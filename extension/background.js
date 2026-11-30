@@ -7,9 +7,34 @@ const MAX_RECONNECT_DELAY = 30000;
 let pairingCode = null;
 let connected = false;
 
-// Keep the service worker alive. Chrome terminates idle MV3 workers after ~30s.
-// setInterval keeps it awake while running; the alarm is a fallback for
-// suspended workers (minimum 1 min period in production, shorter in dev).
+// Captcha/bot-wall markers (lowercase). If the extracted HTML contains several
+// of these, we treat the page as a challenge and trigger a handoff.
+const CAPTCHA_MARKERS = [
+  "verify you are human",
+  "verify you're human",
+  "checking your browser",
+  "please verify you are a human",
+  "slide to verify",
+  "drag the slider",
+  "captcha",
+  "cf-browser-verification",
+  "just a moment",
+  "attention required",
+  "are you a robot",
+  "unusual traffic from your computer",
+];
+
+function looksLikeCaptcha(html) {
+  if (!html) return false;
+  const lower = html.toLowerCase();
+  let hits = 0;
+  for (const m of CAPTCHA_MARKERS) {
+    if (lower.includes(m)) hits++;
+  }
+  return hits >= 2;
+}
+
+// Keep the service worker alive.
 setInterval(() => {
   if (ws && ws.readyState === WebSocket.OPEN) {
     try { ws.send(JSON.stringify({ type: "ping" })); } catch (e) {}
@@ -64,6 +89,7 @@ async function connect() {
   ws.onmessage = async (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
+    if (msg.type === "ping") return;
     if (msg.type === "command") {
       await handleCommand(msg);
     } else if (msg.type === "error") {
@@ -77,9 +103,7 @@ async function connect() {
     scheduleReconnect();
   };
 
-  ws.onerror = () => {
-    // onclose will fire
-  };
+  ws.onerror = () => {};
 }
 
 function scheduleReconnect() {
@@ -114,49 +138,59 @@ async function handleCommand(msg) {
   }
 }
 
+async function extractHtml(tabId, selector) {
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (sel) => {
+      if (sel) {
+        const el = document.querySelector(sel);
+        return el ? el.outerHTML : document.documentElement.outerHTML;
+      }
+      return document.documentElement.outerHTML;
+    },
+    args: [selector],
+  });
+  return (res && res.result) || "";
+}
+
 async function doFetch(params) {
   const url = params.url;
   const waitUntil = params.wait_until || "load";
   const timeoutMs = params.timeout_ms || 30000;
   const selector = params.selector || null;
+  const autoHandoff = params.auto_handoff !== false;
 
-  // Open a new tab
   const tab = await chrome.tabs.create({ url: "about:blank", active: false });
   const tabId = tab.id;
 
   try {
-    // Navigate
     await chrome.tabs.update(tabId, { url });
     await waitForTabLoad(tabId, waitUntil, timeoutMs);
 
-    // Extract HTML
-    const [res] = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (sel) => {
-        if (sel) {
-          const el = document.querySelector(sel);
-          return el ? el.outerHTML : document.documentElement.outerHTML;
-        }
-        return document.documentElement.outerHTML;
-      },
-      args: [selector],
-    });
+    let html = await extractHtml(tabId, selector);
+    let finalUrl = (await chrome.tabs.get(tabId)).url || url;
 
-    const html = (res && res.result) || "";
-    const finalUrl = (await chrome.tabs.get(tabId)).url || url;
-    const status = 200; // tabs API doesn't give HTTP status; best effort
+    // Captcha detection + handoff
+    if (autoHandoff && looksLikeCaptcha(html)) {
+      const handoffResult = await doHandoff({ tab_id: tabId, message: "A captcha or verification page was detected. Please solve it, then click Continue." });
+      if (handoffResult.ok && handoffResult.outcome === "continued") {
+        // Re-extract after user solves
+        await waitForTabLoad(tabId, "load", 10000);
+        html = await extractHtml(tabId, selector);
+        finalUrl = (await chrome.tabs.get(tabId)).url || url;
+      }
+    }
 
-    return { ok: true, html, final_url: finalUrl, status };
+    return { ok: true, html, final_url: finalUrl, status: 200 };
   } finally {
     try { await chrome.tabs.remove(tabId); } catch (e) {}
   }
 }
 
 function waitForTabLoad(tabId, waitUntil, timeoutMs) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     const timer = setTimeout(() => {
       chrome.tabs.onUpdated.removeListener(listener);
-      // resolve anyway (partial load)
       resolve();
     }, timeoutMs);
 
@@ -165,20 +199,16 @@ function waitForTabLoad(tabId, waitUntil, timeoutMs) {
       if (waitUntil === "load" && info.status === "complete") {
         clearTimeout(timer);
         chrome.tabs.onUpdated.removeListener(listener);
-        // small delay for JS to settle
-        setTimeout(resolve, 500);
-      } else if (waitUntil === "domcontentloaded" && (info.status === "loading" || info.status === "complete")) {
-        // resolve early
+        setTimeout(resolve, 800);
       }
     }
     chrome.tabs.onUpdated.addListener(listener);
 
-    // If already complete
     chrome.tabs.get(tabId).then((t) => {
       if (t.status === "complete") {
         clearTimeout(timer);
         chrome.tabs.onUpdated.removeListener(listener);
-        setTimeout(resolve, 300);
+        setTimeout(resolve, 500);
       }
     }).catch(() => {});
   });
@@ -191,27 +221,31 @@ async function doHandoff(params) {
     return { ok: false, error: "tab_id required for handoff" };
   }
 
-  // Inject overlay
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    func: (msg) => {
-      const div = document.createElement("div");
-      div.id = "__browser_api_handoff__";
-      div.style.cssText = "position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;font-family:sans-serif;";
-      div.innerHTML = `<div style="background:#fff;padding:24px;border-radius:12px;max-width:400px;text-align:center;"><p style="margin:0 0 16px;font-size:16px;">${msg}</p><button id="__ba_continue__" style="padding:10px 24px;font-size:16px;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:8px;">Continue</button></div>`;
-      document.body.appendChild(div);
-      return new Promise((resolve) => {
-        document.getElementById("__ba_continue__").addEventListener("click", () => {
-          div.remove();
-          resolve("continued");
+  try {
+    const result = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (msg) => {
+        return new Promise((resolve) => {
+          const existing = document.getElementById("__browser_api_handoff__");
+          if (existing) existing.remove();
+          const div = document.createElement("div");
+          div.id = "__browser_api_handoff__";
+          div.style.cssText = "position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif;";
+          div.innerHTML = `<div style="background:#fff;padding:28px;border-radius:12px;max-width:420px;text-align:center;box-shadow:0 4px 24px rgba(0,0,0,0.3);"><p style="margin:0 0 16px;font-size:16px;line-height:1.5;">${msg}</p><button id="__ba_continue__" style="padding:10px 28px;font-size:16px;cursor:pointer;background:#2563eb;color:#fff;border:none;border-radius:8px;font-weight:600;">Continue</button></div>`;
+          document.body.appendChild(div);
+          document.getElementById("__ba_continue__").addEventListener("click", () => {
+            div.remove();
+            resolve("continued");
+          });
         });
-      });
-    },
-    args: [message],
-  });
-
-  return { ok: true, outcome: "continued" };
+      },
+      args: [message],
+    });
+    const outcome = (result && result[0] && result[0].result) || "continued";
+    return { ok: true, outcome };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e) };
+  }
 }
 
-// Auto-connect on startup
 connect();

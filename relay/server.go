@@ -97,6 +97,7 @@ func (s *Server) Run() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.handleWS)
 	mux.HandleFunc("/fetch", s.handleFetch)
+	mux.HandleFunc("/handoff", s.handleHandoff)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/pair", s.handlePair)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -318,6 +319,77 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- helpers ----
+
+func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		TabID   any    `json:"tab_id"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+
+	s.mu.Lock()
+	ext := s.ext
+	s.mu.Unlock()
+	if ext == nil {
+		// Wait up to 5s
+		for i := 0; i < 50; i++ {
+			time.Sleep(100 * time.Millisecond)
+			s.mu.Lock()
+			ext = s.ext
+			s.mu.Unlock()
+			if ext != nil {
+				break
+			}
+		}
+	}
+	if ext == nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "no extension connected"})
+		return
+	}
+
+	id := fmt.Sprintf("handoff-%d", time.Now().UnixNano())
+	ch := make(chan CommandResult, 1)
+	s.pendingMu.Lock()
+	s.pending[id] = ch
+	s.pendingMu.Unlock()
+
+	params := map[string]any{"message": req.Message}
+	if req.TabID != nil {
+		params["tab_id"] = req.TabID
+	}
+
+	ext.mu.Lock()
+	err := ext.conn.WriteJSON(WSMessage{Type: "command", ID: id, Action: "handoff", Params: params})
+	ext.mu.Unlock()
+	if err != nil {
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
+		writeJSON(w, map[string]any{"ok": false, "error": "write failed: " + err.Error()})
+		return
+	}
+
+	select {
+	case res := <-ch:
+		writeJSON(w, map[string]any{
+			"ok":       res.OK,
+			"outcome":  res.HTML, // reuse field for outcome
+			"error":    res.Error,
+		})
+	case <-time.After(300 * time.Second):
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
+		writeJSON(w, map[string]any{"ok": false, "error": "handoff timed out"})
+	}
+}
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")

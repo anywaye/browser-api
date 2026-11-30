@@ -77,11 +77,11 @@ def status(port=None):
         return {"connected": False, "error": str(e)}
 
 
-def fetch(url, *, wait_until="load", timeout_ms=30000, selector=None, port=None):
+def fetch(url, *, wait_until="load", timeout_ms=30000, selector=None, auto_handoff=True, port=None):
     """Fetch a URL using the real browser. Auto-starts relay if needed."""
     ensure_relay(port)
     base = _base_url(port)
-    payload = {"url": url, "wait_until": wait_until, "timeout_ms": timeout_ms}
+    payload = {"url": url, "wait_until": wait_until, "timeout_ms": timeout_ms, "auto_handoff": auto_handoff}
     if selector:
         payload["selector"] = selector
     data = json.dumps(payload).encode()
@@ -89,7 +89,7 @@ def fetch(url, *, wait_until="load", timeout_ms=30000, selector=None, port=None)
         f"{base}/fetch", data=data, headers={"Content-Type": "application/json"}, method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=(timeout_ms / 1000.0) + 10) as r:
+        with urllib.request.urlopen(req, timeout=310) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         try:
@@ -100,14 +100,26 @@ def fetch(url, *, wait_until="load", timeout_ms=30000, selector=None, port=None)
         return {"ok": False, "error": str(e)}
 
 
-def pair(port=None):
-    """Get a pairing code from the relay."""
+def handoff(tab_id=None, message="Please complete the action, then click Continue.", port=None):
+    """Trigger a handoff (captcha/login) in the browser. Blocks until user clicks Continue."""
     ensure_relay(port)
     base = _base_url(port)
+    payload = {"message": message}
+    if tab_id is not None:
+        payload["tab_id"] = tab_id
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"{base}/handoff", data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
     try:
-        with urllib.request.urlopen(f"{base}/pair", timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=310) as r:
             return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read())
+        except Exception:
+            return {"ok": False, "error": f"HTTP {e.code}: {e.reason}"}
     except Exception as e:
-        return {"error": str(e)}
+        return {"ok": False, "error": str(e)}
 
-__all__ = ["fetch", "status", "pair", "ensure_relay", "DEFAULT_PORT"]
+__all__ = ["fetch", "status", "pair", "handoff", "ensure_relay", "DEFAULT_PORT"]

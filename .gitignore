@@ -12,3 +12,8 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Build artifacts
+relay/browser-api
+client/dist/
+client/build/

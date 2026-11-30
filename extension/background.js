@@ -7,11 +7,20 @@ const MAX_RECONNECT_DELAY = 30000;
 let pairingCode = null;
 let connected = false;
 
-// Keep the service worker alive with an alarm (MV3 terminates idle workers).
+// Keep the service worker alive. Chrome terminates idle MV3 workers after ~30s.
+// setInterval keeps it awake while running; the alarm is a fallback for
+// suspended workers (minimum 1 min period in production, shorter in dev).
+setInterval(() => {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: "ping" })); } catch (e) {}
+  } else {
+    connect();
+  }
+}, 15000);
+
 chrome.alarms.create("keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "keepalive") {
-    // no-op; just wakes the worker
     connect();
   }
 });

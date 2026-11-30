@@ -156,7 +156,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			log.Printf("ws read error: %v", err)
 			break
 		}
-		if msg.Type == "result" {
+			if msg.Type == "ping" {
+				// keepalive from extension, ignore
+				continue
+			}
+			if msg.Type == "result" {
 			s.pendingMu.Lock()
 			ch, ok := s.pending[msg.ID]
 			if ok {
@@ -245,13 +249,22 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 		req.TimeoutMs = 30000
 	}
 
-	s.mu.Lock()
-	ext := s.ext
-	s.mu.Unlock()
+	// Wait up to 5s for the extension to connect (MV3 service worker may be
+	// reconnecting after being suspended by Chrome).
+	var ext *ExtensionConn
+	for i := 0; i < 50; i++ {
+		s.mu.Lock()
+		ext = s.ext
+		s.mu.Unlock()
+		if ext != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if ext == nil {
 		writeJSON(w, map[string]any{
 			"ok":    false,
-			"error": "no extension connected. Run 'browser-api pair' and install the Chrome extension.",
+			"error": "no extension connected. Ensure the browser-api extension is installed and paired.",
 		})
 		return
 	}

@@ -2,6 +2,9 @@
 
 import json
 import os
+import shutil
+import subprocess
+import time
 import urllib.request
 import urllib.error
 
@@ -15,8 +18,57 @@ def _base_url(port=None):
     return f"http://127.0.0.1:{port}"
 
 
+def _relay_binary():
+    """Find the browser-api binary."""
+    p = shutil.which("browser-api")
+    if p:
+        return p
+    home = os.path.expanduser("~")
+    candidate = os.path.join(home, ".local", "bin", "browser-api")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def ensure_relay(port=None):
+    """Ensure the relay is running. Start it if not. Returns True if running."""
+    if port is None:
+        port = int(os.environ.get("BROWSER_API_PORT", DEFAULT_PORT))
+    base = f"http://127.0.0.1:{port}"
+    # Check if already running
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+            if r.status == 200:
+                return True
+    except Exception:
+        pass
+    # Start it
+    binary = _relay_binary()
+    if not binary:
+        return False
+    try:
+        subprocess.Popen(
+            [binary, "serve", "--port", str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(20):
+            time.sleep(0.5)
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+                    if r.status == 200:
+                        return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
 def status(port=None):
-    """Return relay + extension status dict."""
+    """Return relay + extension status dict. Auto-starts relay if needed."""
+    ensure_relay(port)
     url = f"{_base_url(port)}/status"
     try:
         with urllib.request.urlopen(url, timeout=5) as r:
@@ -26,7 +78,8 @@ def status(port=None):
 
 
 def fetch(url, *, wait_until="load", timeout_ms=30000, selector=None, port=None):
-    """Fetch a URL using the real browser. Returns dict with html, final_url, status, ok, error."""
+    """Fetch a URL using the real browser. Auto-starts relay if needed."""
+    ensure_relay(port)
     base = _base_url(port)
     payload = {"url": url, "wait_until": wait_until, "timeout_ms": timeout_ms}
     if selector:
@@ -49,6 +102,7 @@ def fetch(url, *, wait_until="load", timeout_ms=30000, selector=None, port=None)
 
 def pair(port=None):
     """Get a pairing code from the relay."""
+    ensure_relay(port)
     base = _base_url(port)
     try:
         with urllib.request.urlopen(f"{base}/pair", timeout=5) as r:
@@ -56,4 +110,4 @@ def pair(port=None):
     except Exception as e:
         return {"error": str(e)}
 
-__all__ = ["fetch", "status", "pair", "DEFAULT_PORT"]
+__all__ = ["fetch", "status", "pair", "ensure_relay", "DEFAULT_PORT"]

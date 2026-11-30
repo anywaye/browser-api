@@ -1,6 +1,0 @@
-Metadata-Version: 2.4
-Name: anywaye-browser-api
-Version: 0.1.0
-Summary: Python client for browser-api: use your real Chrome browser as an API.
-License: MIT
-Requires-Python: >=3.10

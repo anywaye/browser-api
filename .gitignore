@@ -1,0 +1,14 @@
+# Go
+relay/browser-api
+browser-api
+browser-api-relay
+*.exe
+
+# Python
+client/*.egg-info/
+client/browser_api/__pycache__/
+*.pyc
+__pycache__/
+
+# OS
+.DS_Store

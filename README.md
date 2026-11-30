@@ -1,0 +1,102 @@
+# browser-api
+
+Use your real Chrome browser as an API. Fetch any web page (including
+JavaScript-rendered SPAs, bot-walled pages, and login-gated content) as clean
+HTML/Markdown, using your actual browser session — cookies, logins, and solved
+captchas all carry over.
+
+An open-source, minimal alternative to heavier browser-automation tools.
+MIT licensed.
+
+## Why
+
+Most "fetch this URL" tools use a headless browser with a clean profile. That
+fails on:
+- JavaScript-rendered SPAs (content not in initial HTML)
+- Bot protection (Cloudflare, DataDome, PerimeterX)
+- Login-gated or captcha-protected pages
+
+browser-api drives **your real Chrome** through a tiny extension, so the page
+sees your real browser, your cookies, and your solved captchas. No bundled
+Chromium, no 300 MB download.
+
+## Architecture
+
+```
+┌─────────────┐  WebSocket   ┌──────────────┐   HTTP    ┌─────────────┐
+│  Chrome     │ ◄──────────► │  Go relay    │ ◄────────► │  any client │
+│  (extension)│  commands/   │  browser-api │  POST /fetch│  (Python,   │
+│  real session│  results    │  localhost   │  GET /status│   Node, Go) │
+└─────────────┘              └──────────────┘           └─────────────┘
+```
+
+- **Relay** (Go): single static binary. HTTP API for consumers, WebSocket for the extension.
+- **Extension** (MV3, JS): connects to the relay, executes fetch/handoff commands in your real Chrome.
+- **Client** (Python, more languages coming): thin HTTP wrapper.
+
+## Install
+
+```bash
+# 1. Install the relay binary + Python client
+curl -fsSL https://raw.githubusercontent.com/anywaye/browser-api/master/install.sh | sh
+
+# 2. Load the extension in Chrome
+#    chrome://extensions -> Developer mode -> Load unpacked -> select extension/ dir
+
+# 3. Pair
+browser-api pair          # prints a code
+# Enter the code in the extension's Options page
+
+# 4. Verify
+browser-api status
+```
+
+## Usage (Python)
+
+```python
+from browser_api import fetch, status
+
+print(status())
+# {'connected': True, 'browser': 'Chrome', 'paired': True, 'version': '0.1.0'}
+
+result = fetch("https://example.com")
+print(result["html"][:500])
+print(result["final_url"], result["status"])
+```
+
+## HTTP API
+
+Any language can use the relay directly:
+
+```bash
+# Status
+curl http://127.0.0.1:19999/status
+
+# Fetch
+curl -X POST http://127.0.0.1:19999/fetch \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://example.com", "wait_until": "load", "timeout_ms": 30000}'
+```
+
+## Features (v0.1)
+
+- **Fetch URL → rendered HTML** (JavaScript rendered, waits for load)
+- **Handoff** for captchas/logins (user solves, then continues)
+- **Status check** (is the extension connected?)
+- **Pairing** (one-time setup)
+
+## What's NOT included (by design)
+
+Screenshots, recordings, network capture, tab groups, CDP-level control, webmcp.
+These are out of scope for v0.1. The focus is one thing: **read any web page
+using your real browser.**
+
+## License
+
+MIT
+
+## Credits
+
+Inspired by [OpenCode Browse](https://github.com/anomalyco/browse) (MIT).
+We learned from their pairing, reconnection, and MV3 lifecycle patterns, but
+built a minimal, HTTP-first implementation focused on fetching.

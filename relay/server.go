@@ -1,0 +1,354 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// ---- state ----
+
+type ExtensionConn struct {
+	conn   *websocket.Conn
+	mu     sync.Mutex
+	paired bool
+	browser string
+}
+
+type Server struct {
+	port       int
+	configDir  string
+	mu         sync.Mutex
+	ext        *ExtensionConn
+	pairingCode string
+	pending    map[string]chan CommandResult
+	pendingMu  sync.Mutex
+}
+
+type CommandResult struct {
+	HTML     string `json:"html,omitempty"`
+	FinalURL string `json:"final_url,omitempty"`
+	Status   int    `json:"status,omitempty"`
+	Error    string `json:"error,omitempty"`
+	OK       bool   `json:"ok"`
+}
+
+type Command struct {
+	ID     string          `json:"id"`
+	Action string          `json:"action"`
+	Params map[string]any  `json:"params,omitempty"`
+}
+
+type WSMessage struct {
+	Type   string          `json:"type"` // "command", "result", "pair", "hello"
+	ID     string          `json:"id,omitempty"`
+	Action string          `json:"action,omitempty"`
+	Params map[string]any  `json:"params,omitempty"`
+	Code   string          `json:"code,omitempty"`
+	Result *CommandResult  `json:"result,omitempty"`
+	Browser string         `json:"browser,omitempty"`
+	Error   string         `json:"error,omitempty"`
+}
+
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
+func NewServer(port int, configDir string) *Server {
+	s := &Server{
+		port:      port,
+		configDir: configDir,
+		pending:   make(map[string]chan CommandResult),
+	}
+	s.loadPairingCode()
+	return s
+}
+
+func (s *Server) loadPairingCode() {
+	path := filepath.Join(s.configDir, "pairing_code")
+	data, err := os.ReadFile(path)
+	if err == nil && len(data) > 0 {
+		s.pairingCode = string(data)
+		return
+	}
+	s.pairingCode = generateCode()
+	os.WriteFile(path, []byte(s.pairingCode), 0600)
+}
+
+func generateCode() string {
+	// 6-digit code
+	b := make([]byte, 3)
+	// simple deterministic-ish from time
+	t := time.Now().UnixNano()
+	for i := range b {
+		b[i] = byte((t >> (i * 8)) & 0xFF)
+	}
+	return fmt.Sprintf("%06d", int(b[0])<<16|int(b[1])<<8|int(b[2]) % 1000000)
+}
+
+func (s *Server) Run() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", s.handleWS)
+	mux.HandleFunc("/fetch", s.handleFetch)
+	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/pair", s.handlePair)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.Write([]byte("ok"))
+	})
+
+	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
+	return http.ListenAndServe(addr, mux)
+}
+
+// ---- WebSocket handler ----
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("ws upgrade error: %v", err)
+		return
+	}
+
+	// Wait for hello/pair message
+	var hello WSMessage
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := conn.ReadJSON(&hello); err != nil {
+		conn.Close()
+		return
+	}
+	conn.SetReadDeadline(time.Time{})
+
+	if hello.Type == "pair" {
+		if hello.Code != s.pairingCode {
+			conn.WriteJSON(WSMessage{Type: "error", Error: "invalid pairing code"})
+			conn.Close()
+			return
+		}
+		// paired
+	}
+
+	ext := &ExtensionConn{conn: conn, paired: true, browser: hello.Browser}
+	if hello.Browser == "" {
+		ext.browser = "Chrome"
+	}
+
+	s.mu.Lock()
+	if s.ext != nil && s.ext.conn != nil {
+		s.ext.conn.Close()
+	}
+	s.ext = ext
+	s.mu.Unlock()
+
+	log.Printf("extension connected: %s", ext.browser)
+
+	// read loop
+	for {
+		var msg WSMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			log.Printf("ws read error: %v", err)
+			break
+		}
+		if msg.Type == "result" {
+			s.pendingMu.Lock()
+			ch, ok := s.pending[msg.ID]
+			if ok {
+				delete(s.pending, msg.ID)
+				s.pendingMu.Unlock()
+				res := CommandResult{OK: true}
+				if msg.Result != nil {
+					res = *msg.Result
+				}
+				ch <- res
+			} else {
+				s.pendingMu.Unlock()
+			}
+		}
+	}
+
+	// cleanup
+	s.mu.Lock()
+	if s.ext == ext {
+		s.ext = nil
+	}
+	s.mu.Unlock()
+	conn.Close()
+	log.Printf("extension disconnected")
+}
+
+// ---- HTTP handlers ----
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	status := map[string]any{
+		"connected": false,
+		"browser":   "",
+		"paired":    false,
+		"version":   version,
+	}
+	if s.ext != nil {
+		status["connected"] = true
+		status["browser"] = s.ext.browser
+		status["paired"] = s.ext.paired
+	}
+	writeJSON(w, status)
+}
+
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "GET" {
+		writeJSON(w, map[string]string{"code": s.pairingCode})
+		return
+	}
+	// POST: verify code
+	var body struct {
+		Code string `json:"code"`
+	}
+	json.NewDecoder(r.Body).Decode(&body)
+	if body.Code != s.pairingCode {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid code"})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		URL       string `json:"url"`
+		WaitUntil string `json:"wait_until"`
+		TimeoutMs int    `json:"timeout_ms"`
+		Selector  string `json:"selector"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if req.URL == "" {
+		writeJSON(w, map[string]any{"ok": false, "error": "url required"})
+		return
+	}
+	if req.WaitUntil == "" {
+		req.WaitUntil = "load"
+	}
+	if req.TimeoutMs == 0 {
+		req.TimeoutMs = 30000
+	}
+
+	s.mu.Lock()
+	ext := s.ext
+	s.mu.Unlock()
+	if ext == nil {
+		writeJSON(w, map[string]any{
+			"ok":    false,
+			"error": "no extension connected. Run 'browser-api pair' and install the Chrome extension.",
+		})
+		return
+	}
+
+	// send command
+	id := fmt.Sprintf("cmd-%d", time.Now().UnixNano())
+	ch := make(chan CommandResult, 1)
+	s.pendingMu.Lock()
+	s.pending[id] = ch
+	s.pendingMu.Unlock()
+
+	cmd := Command{
+		ID:     id,
+		Action: "fetch",
+		Params: map[string]any{
+			"url":        req.URL,
+			"wait_until": req.WaitUntil,
+			"timeout_ms": req.TimeoutMs,
+			"selector":   req.Selector,
+		},
+	}
+	data, _ := json.Marshal(WSMessage{Type: "command", ID: id, Action: "fetch", Params: cmd.Params})
+	ext.mu.Lock()
+	err := ext.conn.WriteJSON(WSMessage{Type: "command", ID: id, Action: "fetch", Params: cmd.Params})
+	ext.mu.Unlock()
+	if err != nil {
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
+		writeJSON(w, map[string]any{"ok": false, "error": "write failed: " + err.Error()})
+		return
+	}
+	_ = data
+
+	// wait for result
+	select {
+	case res := <-ch:
+		writeJSON(w, map[string]any{
+			"ok":        res.OK,
+			"html":      res.HTML,
+			"final_url": res.FinalURL,
+			"status":    res.Status,
+			"error":     res.Error,
+		})
+	case <-time.After(time.Duration(req.TimeoutMs+5000) * time.Millisecond):
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
+		writeJSON(w, map[string]any{"ok": false, "error": "timeout waiting for extension"})
+	}
+}
+
+// ---- helpers ----
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+// ---- status check (for CLI) ----
+
+type StatusInfo struct {
+	Extension string
+	Browser   string
+	Paired    bool
+}
+
+func CheckStatus(port int) (StatusInfo, error) {
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/status", port))
+	if err != nil {
+		return StatusInfo{}, err
+	}
+	defer resp.Body.Close()
+	var data map[string]any
+	json.NewDecoder(resp.Body).Decode(&data)
+	info := StatusInfo{}
+	if v, ok := data["connected"].(bool); ok && v {
+		info.Extension = "connected"
+	} else {
+		info.Extension = "not connected"
+	}
+	if v, ok := data["browser"].(string); ok {
+		info.Browser = v
+	}
+	if v, ok := data["paired"].(bool); ok {
+		info.Paired = v
+	}
+	return info, nil
+}
+
+func GeneratePairingCode(port int) (string, error) {
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/pair", port))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var data map[string]string
+	json.NewDecoder(resp.Body).Decode(&data)
+	return data["code"], nil
+}

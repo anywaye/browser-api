@@ -16,10 +16,12 @@ import (
 // ---- state ----
 
 type ExtensionConn struct {
-	conn    *websocket.Conn
-	mu      sync.Mutex
-	paired  bool
-	browser string
+	conn         *websocket.Conn
+	mu           sync.Mutex
+	paired       bool
+	browser      string
+	protocol     int
+	capabilities []string
 }
 
 type Server struct {
@@ -49,14 +51,16 @@ type Command struct {
 }
 
 type WSMessage struct {
-	Type    string         `json:"type"` // "command", "result", "pair", "hello"
-	ID      string         `json:"id,omitempty"`
-	Action  string         `json:"action,omitempty"`
-	Params  map[string]any `json:"params,omitempty"`
-	Code    string         `json:"code,omitempty"`
-	Result  *CommandResult `json:"result,omitempty"`
-	Browser string         `json:"browser,omitempty"`
-	Error   string         `json:"error,omitempty"`
+	Type         string         `json:"type"` // "command", "result", "pair", "hello"
+	Protocol     int            `json:"protocol,omitempty"`
+	Capabilities []string       `json:"capabilities,omitempty"`
+	ID           string         `json:"id,omitempty"`
+	Action       string         `json:"action,omitempty"`
+	Params       map[string]any `json:"params,omitempty"`
+	Code         string         `json:"code,omitempty"`
+	Result       *CommandResult `json:"result,omitempty"`
+	Browser      string         `json:"browser,omitempty"`
+	Error        string         `json:"error,omitempty"`
 }
 
 var upgrader = websocket.Upgrader{
@@ -102,6 +106,11 @@ func (s *Server) Run() error {
 	mux.HandleFunc("/handoff", s.handleHandoff)
 	mux.HandleFunc("/tabs", s.handleTabs)
 	mux.HandleFunc("/eval", s.handleEval)
+	mux.HandleFunc("/navigate", s.handleNavigate)
+	mux.HandleFunc("/wait_for", s.handleWaitFor)
+	mux.HandleFunc("/snapshot", s.handleSnapshot)
+	mux.HandleFunc("/input", s.handleInput)
+	mux.HandleFunc("/version", s.handleVersion)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/pair", s.handlePair)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +149,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		// paired
 	}
 
-	ext := &ExtensionConn{conn: conn, paired: true, browser: hello.Browser}
+	ext := &ExtensionConn{
+		conn: conn, paired: true, browser: hello.Browser,
+		protocol: hello.Protocol, capabilities: hello.Capabilities,
+	}
 	if hello.Browser == "" {
 		ext.browser = "Chrome"
 	}
@@ -207,6 +219,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		status["connected"] = true
 		status["browser"] = s.ext.browser
 		status["paired"] = s.ext.paired
+		status["protocol"] = s.ext.protocol
+		status["capabilities"] = s.ext.capabilities
 	}
 	writeJSON(w, status)
 }
@@ -368,6 +382,7 @@ func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		Client  string `json:"client"`
 		Action  string `json:"action"`
 		URL     string `json:"url"`
 		TabID   any    `json:"tab_id"`
@@ -381,7 +396,8 @@ func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
 		req.Action = "list"
 	}
 	res, err := s.sendCommand("tabs", map[string]any{
-		"action": req.Action, "url": req.URL, "tab_id": req.TabID,
+		"client": clientParam(req.Client), "action": req.Action,
+		"url": req.URL, "tab_id": req.TabID,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -397,6 +413,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		Client     string `json:"client"`
 		TabID      any    `json:"tab_id"`
 		Expression string `json:"expression"`
 		Timeout    int    `json:"timeout_ms"`
@@ -410,6 +427,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.sendCommand("eval", map[string]any{
+		"client": clientParam(req.Client),
 		"tab_id": req.TabID, "expression": req.Expression,
 	}, req.Timeout)
 	if err != nil {

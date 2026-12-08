@@ -105,6 +105,35 @@ curl -X POST http://127.0.0.1:19999/eval \
   -d '{"tab_id":"<from tabs.open>","expression":"document.title"}'
 ```
 
+### Control primitives
+
+The relay announces its protocol and capabilities at `GET /version`; the extension
+sends the same in its WebSocket hello. Every command accepts an optional `client`
+so multiple consumers can share one extension without colliding on tab ids.
+
+```bash
+# Load a URL in a held tab and wait for load
+curl -X POST http://127.0.0.1:19999/navigate \
+  -H 'Content-Type: application/json' \
+  -d '{"client":"reach","tab_id":"<id>","url":"https://example.com"}'
+
+# Wait for a selector, text, or load state
+curl -X POST http://127.0.0.1:19999/wait_for \
+  -H 'Content-Type: application/json' \
+  -d '{"client":"reach","tab_id":"<id>","selector":"h1"}'
+
+# Bounded DOM outline with stable element refs
+curl -X POST http://127.0.0.1:19999/snapshot \
+  -H 'Content-Type: application/json' \
+  -d '{"client":"reach","tab_id":"<id>"}'
+
+# Act on one ref: click, fill, type, press, select
+curl -X POST http://127.0.0.1:19999/input \
+  -H 'Content-Type: application/json' \
+  -d '{"client":"reach","tab_id":"<id>","action":"click","ref":"e0"}'
+```
+
+Python client: `version()`, `navigate()`, `wait_for()`, `snapshot()`, `input()`.
 `/fetch` stays backward compatible and is now a composition of these primitives:
 a temporary held tab, load, extract, handoff if needed, close.
 

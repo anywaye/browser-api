@@ -1,5 +1,10 @@
 // background.js — browser-api MV3 service worker
 const DEFAULT_PORT = 19999;
+const PROTOCOL = 1;
+const CAPABILITIES = [
+  "fetch", "handoff", "tabs", "eval",
+  "navigate", "wait_for", "snapshot", "input",
+];
 let ws = null;
 let reconnectTimer = null;
 let reconnectDelay = 1000;
@@ -78,7 +83,11 @@ async function connect() {
   ws.onopen = async () => {
     reconnectDelay = 1000;
     const browser = navigator.userAgent.includes("Edg") ? "Edge" : "Chrome";
-    const hello = { type: "hello", browser };
+    const hello = {
+      type: "hello", browser,
+      protocol: PROTOCOL,
+      capabilities: CAPABILITIES,
+    };
     if (code) {
       hello.type = "pair";
       hello.code = code;
@@ -136,6 +145,18 @@ async function handleCommand(msg) {
     } else if (action === "eval") {
       const result = await doEval(params || {});
       await sendResult(id, result);
+    } else if (action === "navigate") {
+      const result = await doNavigate(params || {});
+      await sendResult(id, result);
+    } else if (action === "wait_for") {
+      const result = await doWaitFor(params || {});
+      await sendResult(id, result);
+    } else if (action === "snapshot") {
+      const result = await doSnapshot(params || {});
+      await sendResult(id, result);
+    } else if (action === "input") {
+      const result = await doInput(params || {});
+      await sendResult(id, result);
     } else {
       await sendResult(id, { ok: false, error: "unknown action: " + action });
     }
@@ -146,70 +167,185 @@ async function handleCommand(msg) {
 
 // Persistent tabs: a client can open a tab once, then run several commands in it.
 // Tabs are background tabs so the user's browsing is not interrupted.
+// Keys are namespaced by client so several consumers can share one extension.
 const heldTabs = new Map();
 
+function tabKey(client, id) {
+  const s = String(id ?? "");
+  if (s.includes(":")) return s;
+  return String(client || "default") + ":" + s;
+}
+
+async function withDebugger(tabId, fn) {
+  const target = { tabId };
+  await new Promise((resolve, reject) => {
+    chrome.debugger.attach(target, "1.3", () => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message)); else resolve();
+    });
+  });
+  try {
+    return await fn();
+  } finally {
+    await new Promise((resolve) => {
+      chrome.debugger.detach(target, () => { void chrome.runtime.lastError; resolve(); });
+    });
+  }
+}
+
+async function cdpEval(tabId, expression) {
+  return withDebugger(tabId, async () => {
+    const out = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression, returnByValue: true, awaitPromise: true,
+    });
+    if (out.exceptionDetails) {
+      throw new Error(out.exceptionDetails.text || "evaluation failed");
+    }
+    return out.result && ("value" in out.result ? out.result.value : out.result.description);
+  });
+}
+
 async function doTabs(params) {
+  const client = params.client || "default";
   const action = params.action || "list";
   if (action === "open") {
     const url = params.url || "about:blank";
     const tab = await chrome.tabs.create({ url, active: false });
-    heldTabs.set(String(tab.id), tab.id);
-    return { ok: true, tabs: [{ tab_id: String(tab.id), url, title: "" }] };
+    const key = tabKey(client, tab.id);
+    heldTabs.set(key, tab.id);
+    return { ok: true, tabs: [{ tab_id: key, url, title: "" }] };
   }
   if (action === "close") {
-    const id = String(params.tab_id ?? "");
-    const realId = heldTabs.get(id);
+    const key = tabKey(client, params.tab_id);
+    const realId = heldTabs.get(key);
     if (realId !== undefined) {
       try { await chrome.tabs.remove(realId); } catch (e) {}
-      heldTabs.delete(id);
+      heldTabs.delete(key);
       return { ok: true, tabs: [] };
     }
     return { ok: false, error: "unknown tab_id" };
   }
   const list = [];
-  for (const [id, realId] of heldTabs) {
+  for (const [key, realId] of heldTabs) {
     try {
       const tab = await chrome.tabs.get(realId);
-      list.push({ tab_id: id, url: tab.url || "", title: tab.title || "" });
+      list.push({ tab_id: key, url: tab.url || "", title: tab.title || "" });
     } catch (e) {
-      heldTabs.delete(id);
+      heldTabs.delete(key);
     }
   }
   return { ok: true, tabs: list };
 }
 
 async function doEval(params) {
-  const id = String(params.tab_id ?? "");
-  const realId = heldTabs.get(id);
+  const key = tabKey(params.client, params.tab_id);
+  const realId = heldTabs.get(key);
   if (realId === undefined) return { ok: false, error: "unknown tab_id; open it with tabs.open first" };
-  const expression = params.expression;
-  if (!expression) return { ok: false, error: "expression required" };
-  // CDP Runtime.evaluate (same primitive OpenCode Browse uses) avoids the page's
-  // Content Security Policy, which would reject new Function()/eval in the page.
-  const target = { tabId: realId };
+  if (!params.expression) return { ok: false, error: "expression required" };
   try {
-    await new Promise((resolve, reject) => {
-      chrome.debugger.attach(target, "1.3", () => {
-        const err = chrome.runtime.lastError;
-        if (err) reject(new Error(err.message)); else resolve();
-      });
-    });
-    try {
-      const out = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
-        expression,
-        returnByValue: true,
-        awaitPromise: true,
-      });
-      if (out.exceptionDetails) {
-        return { ok: false, error: out.exceptionDetails.text || "evaluation failed" };
+    const value = await cdpEval(realId, params.expression);
+    return { ok: true, value: value === undefined ? null : value };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+async function doNavigate(params) {
+  const key = tabKey(params.client, params.tab_id);
+  const realId = heldTabs.get(key);
+  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  if (!params.url) return { ok: false, error: "url required" };
+  try {
+    const tab = await chrome.tabs.update(realId, { url: params.url });
+    const timeout = params.timeout_ms || 30000;
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const current = await chrome.tabs.get(realId);
+      if (current.status === "complete") {
+        return { ok: true, value: { url: current.url || params.url, status: "complete" } };
       }
-      const value = out.result && ("value" in out.result ? out.result.value : out.result.description);
-      return { ok: true, value: value === undefined ? null : value };
-    } finally {
-      await new Promise((resolve) => {
-        chrome.debugger.detach(target, () => { void chrome.runtime.lastError; resolve(); });
-      });
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }
+    return { ok: false, error: "navigate timed out waiting for load" };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+async function doWaitFor(params) {
+  const key = tabKey(params.client, params.tab_id);
+  const realId = heldTabs.get(key);
+  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  const timeout = params.timeout_ms || 30000;
+  let expression;
+  if (params.selector) {
+    expression = "!!document.querySelector(" + JSON.stringify(params.selector) + ")";
+  } else if (params.text) {
+    expression = "(document.body && document.body.innerText || '').includes(" + JSON.stringify(params.text) + ")";
+  } else {
+    expression = "document.readyState === 'complete'";
+  }
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    try {
+      if (await cdpEval(realId, expression)) {
+        return { ok: true, value: { matched: true } };
+      }
+    } catch (e) {
+      // page navigating; retry
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return { ok: false, error: "wait_for timed out" };
+}
+
+async function doSnapshot(params) {
+  const key = tabKey(params.client, params.tab_id);
+  const realId = heldTabs.get(key);
+  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  const expression = `(() => {
+    const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[contenteditable="true"]')).slice(0, 200);
+    return els.map((el, i) => {
+      const ref = 'e' + i;
+      el.setAttribute('data-ba-ref', ref);
+      return { ref, tag: el.tagName.toLowerCase(), text: String(el.innerText || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 160), href: el.href || '' };
+    });
+  })()`;
+  try {
+    const value = await cdpEval(realId, expression);
+    return { ok: true, value: value || [] };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+async function doInput(params) {
+  const key = tabKey(params.client, params.tab_id);
+  const realId = heldTabs.get(key);
+  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  const action = params.action;
+  const allowed = ["click", "fill", "type", "press", "select"];
+  if (!allowed.includes(action)) return { ok: false, error: "unsupported input action" };
+  const ref = JSON.stringify(String(params.ref || ""));
+  const value = JSON.stringify(String(params.value || ""));
+  const expression = `(() => {
+    const el = document.querySelector('[data-ba-ref=' + ${ref.replace(/"/g, "'")} + ']');
+    if (!el) return { ok: false, error: 'stale or unknown ref' };
+    const a = ${JSON.stringify(action)};
+    const v = ${value};
+    if (a === 'click') el.click();
+    else if (a === 'fill' || a === 'type' || a === 'select') {
+      if ('value' in el) el.value = v;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } else if (a === 'press') {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: v, bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent('keyup', { key: v, bubbles: true }));
+    }
+    return { ok: true };
+  })()`;
+  try {
+    return await cdpEval(realId, expression);
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }

@@ -156,4 +156,57 @@ def eval_js(tab_id, expression, *, timeout_ms=30000, port=None):
         return {"ok": False, "error": str(e)}
 
 
-__all__ = ["fetch", "status", "pair", "handoff", "tabs", "eval_js", "ensure_relay", "DEFAULT_PORT"]
+def _post(path, payload, timeout_s):
+    ensure_relay(payload.get("port"))
+    req = urllib.request.Request(
+        f"{_base_url(payload.get('port'))}{path}",
+        data=json.dumps({k: v for k, v in payload.items() if k != "port"}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def navigate(tab_id, url, *, client="default", wait_until="load", timeout_ms=30000, port=None):
+    """Load a URL in a held tab and wait for load. Returns {ok, result, error}."""
+    return _post("/navigate", {"client": client, "tab_id": tab_id, "url": url,
+                               "wait_until": wait_until, "timeout_ms": timeout_ms, "port": port},
+                 timeout_ms / 1000 + 10)
+
+
+def wait_for(tab_id, *, client="default", selector=None, text=None, timeout_ms=30000, port=None):
+    """Wait for a selector, text, or complete load in a held tab."""
+    return _post("/wait_for", {"client": client, "tab_id": tab_id, "selector": selector,
+                               "text": text, "timeout_ms": timeout_ms, "port": port},
+                 timeout_ms / 1000 + 10)
+
+
+def snapshot(tab_id, *, client="default", timeout_ms=30000, port=None):
+    """Return a bounded DOM outline with stable element refs."""
+    return _post("/snapshot", {"client": client, "tab_id": tab_id, "timeout_ms": timeout_ms, "port": port},
+                 timeout_ms / 1000 + 10)
+
+
+def input(tab_id, action, *, client="default", ref=None, value=None, timeout_ms=30000, port=None):
+    """Act on one snapshot ref: click, fill, type, press or select."""
+    return _post("/input", {"client": client, "tab_id": tab_id, "action": action,
+                            "ref": ref, "value": value, "timeout_ms": timeout_ms, "port": port},
+                 timeout_ms / 1000 + 10)
+
+
+def version(port=None):
+    """Return relay protocol, version and extension capabilities."""
+    ensure_relay(port)
+    try:
+        with urllib.request.urlopen(f"{_base_url(port)}/version", timeout=5) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"error": str(e)}
+
+
+__all__ = ["fetch", "status", "pair", "handoff", "tabs", "eval_js",
+           "navigate", "wait_for", "snapshot", "input", "version",
+           "ensure_relay", "DEFAULT_PORT"]

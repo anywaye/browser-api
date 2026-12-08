@@ -4,6 +4,7 @@ const PROTOCOL = 1;
 const CAPABILITIES = [
   "fetch", "handoff", "tabs", "eval",
   "navigate", "wait_for", "snapshot", "input",
+  "screenshot", "console", "network",
 ];
 let ws = null;
 let reconnectTimer = null;
@@ -157,6 +158,15 @@ async function handleCommand(msg) {
     } else if (action === "input") {
       const result = await doInput(params || {});
       await sendResult(id, result);
+    } else if (action === "screenshot") {
+      const result = await doScreenshot(params || {});
+      await sendResult(id, result);
+    } else if (action === "console") {
+      const result = await doConsole(params || {});
+      await sendResult(id, result);
+    } else if (action === "network") {
+      const result = await doNetwork(params || {});
+      await sendResult(id, result);
     } else {
       await sendResult(id, { ok: false, error: "unknown action: " + action });
     }
@@ -176,21 +186,34 @@ function tabKey(client, id) {
   return String(client || "default") + ":" + s;
 }
 
-async function withDebugger(tabId, fn) {
+// Attached tabs are kept open for console/network capture; single-shot commands
+// borrow an existing attach instead of fighting another debugger for the tab.
+const attachedTabs = new Set();
+
+async function ensureAttached(tabId) {
   const target = { tabId };
+  if (attachedTabs.has(tabId)) return target;
   await new Promise((resolve, reject) => {
     chrome.debugger.attach(target, "1.3", () => {
       const err = chrome.runtime.lastError;
       if (err) reject(new Error(err.message)); else resolve();
     });
   });
-  try {
-    return await fn();
-  } finally {
-    await new Promise((resolve) => {
-      chrome.debugger.detach(target, () => { void chrome.runtime.lastError; resolve(); });
-    });
-  }
+  attachedTabs.add(tabId);
+  return target;
+}
+
+async function detachTab(tabId) {
+  if (!attachedTabs.has(tabId)) return;
+  await new Promise((resolve) => {
+    chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; resolve(); });
+  });
+  attachedTabs.delete(tabId);
+}
+
+async function withDebugger(tabId, fn) {
+  await ensureAttached(tabId);
+  return fn();
 }
 
 async function cdpEval(tabId, expression) {
@@ -210,7 +233,11 @@ async function doTabs(params) {
   const action = params.action || "list";
   if (action === "open") {
     const url = params.url || "about:blank";
-    const tab = await chrome.tabs.create({ url, active: false });
+    const incognito = params.profile === "isolated";
+    const tab = await chrome.tabs.create({
+      url, active: false,
+      ...(incognito ? { incognito: true } : {}),
+    });
     const key = tabKey(client, tab.id);
     heldTabs.set(key, tab.id);
     return { ok: true, tabs: [{ tab_id: key, url, title: "" }] };
@@ -346,6 +373,92 @@ async function doInput(params) {
   })()`;
   try {
     return await cdpEval(realId, expression);
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+// CDP event capture. Events are kept per tab, bounded, and drained by read.
+const cdpEvents = new Map();
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (tabId === undefined) return;
+  const kind = method.startsWith("Network.") ? "network"
+    : (method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") ? "console"
+      : null;
+  if (!kind) return;
+  const key = tabId + ":" + kind;
+  const list = cdpEvents.get(key) || [];
+  list.push({ method, params, at: Date.now() });
+  if (list.length > 500) list.shift();
+  cdpEvents.set(key, list);
+});
+
+function resolveTab(params) {
+  const key = tabKey(params.client, params.tab_id);
+  const realId = heldTabs.get(key);
+  if (realId === undefined) throw new Error("unknown tab_id; open it with tabs.open first");
+  return realId;
+}
+
+async function doScreenshot(params) {
+  try {
+    const tabId = resolveTab(params);
+    const format = params.format === "jpeg" ? "jpeg" : "png";
+    const result = await chrome.debugger.sendCommand(await ensureAttached(tabId), "Page.captureScreenshot", {
+      format, quality: format === "jpeg" ? (params.quality || 80) : undefined,
+      captureBeyondViewport: !!params.full_page, fromSurface: true,
+    });
+    return { ok: true, value: { data: result.data, format } };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+async function doConsole(params) {
+  try {
+    const tabId = resolveTab(params);
+    const target = await ensureAttached(tabId);
+    const action = params.action || "read";
+    if (action === "start") {
+      await chrome.debugger.sendCommand(target, "Runtime.enable");
+      return { ok: true, value: { started: true } };
+    }
+    const key = tabId + ":console";
+    if (action === "stop") {
+      await detachTab(tabId);
+      const events = cdpEvents.get(key) || [];
+      cdpEvents.delete(key);
+      return { ok: true, value: events };
+    }
+    const events = cdpEvents.get(key) || [];
+    cdpEvents.set(key, []);
+    return { ok: true, value: events };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+async function doNetwork(params) {
+  try {
+    const tabId = resolveTab(params);
+    const target = await ensureAttached(tabId);
+    const action = params.action || "read";
+    if (action === "start") {
+      await chrome.debugger.sendCommand(target, "Network.enable");
+      return { ok: true, value: { started: true } };
+    }
+    const key = tabId + ":network";
+    if (action === "stop") {
+      await chrome.debugger.sendCommand(target, "Network.disable").catch(() => {});
+      await detachTab(tabId);
+      const events = cdpEvents.get(key) || [];
+      cdpEvents.delete(key);
+      return { ok: true, value: events };
+    }
+    const events = cdpEvents.get(key) || [];
+    cdpEvents.set(key, []);
+    return { ok: true, value: events };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }

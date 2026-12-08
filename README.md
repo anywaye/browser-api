@@ -134,6 +134,33 @@ curl -X POST http://127.0.0.1:19999/input \
 ```
 
 Python client: `version()`, `navigate()`, `wait_for()`, `snapshot()`, `input()`.
+### Observability and capture
+
+```bash
+# Console events (start, read, stop)
+curl -X POST http://127.0.0.1:19999/console \
+  -H 'Content-Type: application/json' -d '{"tab_id":"<id>","action":"start"}'
+curl -X POST http://127.0.0.1:19999/console \
+  -H 'Content-Type: application/json' -d '{"tab_id":"<id>","action":"read"}'
+
+# Network events (start, read, stop)
+curl -X POST http://127.0.0.1:19999/network \
+  -H 'Content-Type: application/json' -d '{"tab_id":"<id>","action":"start"}'
+
+# Screenshot as base64 PNG
+curl -X POST http://127.0.0.1:19999/screenshot \
+  -H 'Content-Type: application/json' -d '{"tab_id":"<id>","format":"png"}'
+```
+
+Python client: `console()`, `network()`, `screenshot()`.
+
+### Real browser vs isolated profile
+
+`tabs.open` accepts `profile: "isolated"`, which opens the tab in Chrome's
+incognito context (`chrome.tabs.create({ incognito: true })`). It is the same
+browser process and the same relay — no second browser to manage — but a
+separate cookie jar. Use `"isolated"` for risky or experimental sites; the
+default is the user's real session.
 `/fetch` stays backward compatible and is now a composition of these primitives:
 a temporary held tab, load, extract, handoff if needed, close.
 

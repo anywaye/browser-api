@@ -12,6 +12,7 @@ const protocolVersion = 1
 var protocolCapabilities = []string{
 	"fetch", "handoff", "tabs", "eval",
 	"navigate", "wait_for", "snapshot", "input",
+	"screenshot", "console", "network",
 }
 
 func clientParam(v any) string {
@@ -158,4 +159,88 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": res.OK, "result": res.Value, "error": res.Error})
+}
+
+// handleScreenshot captures a PNG/JPEG of a held tab via CDP.
+func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		Client   string `json:"client"`
+		TabID    any    `json:"tab_id"`
+		Format   string `json:"format"`
+		Quality  int    `json:"quality"`
+		FullPage bool   `json:"full_page"`
+		Timeout  int    `json:"timeout_ms"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if req.Format == "" {
+		req.Format = "png"
+	}
+	res, err := s.sendCommand("screenshot", map[string]any{
+		"client": clientParam(req.Client), "tab_id": req.TabID,
+		"format": req.Format, "quality": req.Quality, "full_page": req.FullPage,
+	}, req.Timeout)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": res.OK, "image": res.Value, "error": res.Error})
+}
+
+// handleConsole starts/stops/reads console events for a held tab.
+func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		Client  string `json:"client"`
+		TabID   any    `json:"tab_id"`
+		Action  string `json:"action"`
+		Timeout int    `json:"timeout_ms"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	res, err := s.sendCommand("console", map[string]any{
+		"client": clientParam(req.Client), "tab_id": req.TabID, "action": req.Action,
+	}, req.Timeout)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": res.OK, "events": res.Value, "error": res.Error})
+}
+
+// handleNetwork starts/stops/reads network events for a held tab.
+func (s *Server) handleNetwork(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		Client  string `json:"client"`
+		TabID   any    `json:"tab_id"`
+		Action  string `json:"action"`
+		Timeout int    `json:"timeout_ms"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	res, err := s.sendCommand("network", map[string]any{
+		"client": clientParam(req.Client), "tab_id": req.TabID, "action": req.Action,
+	}, req.Timeout)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": res.OK, "events": res.Value, "error": res.Error})
 }

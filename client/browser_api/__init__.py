@@ -122,14 +122,16 @@ def handoff(tab_id=None, message="Please complete the action, then click Continu
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-def tabs(action="list", *, url=None, tab_id=None, timeout_ms=30000, port=None):
-    """Open, list or close persistent background tabs. Returns {ok, tabs, error}."""
+def tabs(action="list", *, url=None, tab_id=None, profile=None, timeout_ms=30000, port=None):
+    """Open, list or close persistent background tabs. profile='isolated' uses incognito."""
     ensure_relay(port)
     payload = {"action": action, "timeout_ms": timeout_ms}
     if url is not None:
         payload["url"] = url
     if tab_id is not None:
         payload["tab_id"] = tab_id
+    if profile is not None:
+        payload["profile"] = profile
     req = urllib.request.Request(
         f"{_base_url(port)}/tabs", data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST",
@@ -207,6 +209,28 @@ def version(port=None):
         return {"error": str(e)}
 
 
+def screenshot(tab_id, *, format="png", quality=80, full_page=False, timeout_ms=30000, port=None):
+    """Capture a held tab as base64 PNG/JPEG via CDP."""
+    return _post("/screenshot", {"tab_id": tab_id, "format": format, "quality": quality,
+                                 "full_page": full_page, "timeout_ms": timeout_ms, "port": port},
+                 timeout_ms / 1000 + 10)
+
+
+def console(tab_id, action="read", *, timeout_ms=30000, port=None):
+    """Start, read or stop console capture for a held tab."""
+    return _post("/console", {"tab_id": tab_id, "action": action,
+                              "timeout_ms": timeout_ms, "port": port},
+                 timeout_ms / 1000 + 10)
+
+
+def network(tab_id, action="read", *, timeout_ms=30000, port=None):
+    """Start, read or stop network event capture for a held tab."""
+    return _post("/network", {"tab_id": tab_id, "action": action,
+                              "timeout_ms": timeout_ms, "port": port},
+                 timeout_ms / 1000 + 10)
+
+
 __all__ = ["fetch", "status", "pair", "handoff", "tabs", "eval_js",
            "navigate", "wait_for", "snapshot", "input", "version",
+           "screenshot", "console", "network",
            "ensure_relay", "DEFAULT_PORT"]

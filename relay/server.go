@@ -38,6 +38,7 @@ type CommandResult struct {
 	Status   int    `json:"status,omitempty"`
 	Error    string `json:"error,omitempty"`
 	Value    any    `json:"value,omitempty"`
+	Tabs     any    `json:"tabs,omitempty"`
 	OK       bool   `json:"ok"`
 }
 
@@ -386,7 +387,7 @@ func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": res.OK, "tabs": res.Value, "error": res.Error})
+	writeJSON(w, map[string]any{"ok": res.OK, "tabs": res.Tabs, "error": res.Error})
 }
 
 // handleEval runs a JS expression in a held tab and returns a JSON-safe value.

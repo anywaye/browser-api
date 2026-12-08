@@ -28,6 +28,7 @@
   "permissions": [
     "tabs",
     "scripting",
+    "debugger",
     "storage",
     "alarms"
   ],

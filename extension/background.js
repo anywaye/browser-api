@@ -184,51 +184,32 @@ async function doEval(params) {
   if (realId === undefined) return { ok: false, error: "unknown tab_id; open it with tabs.open first" };
   const expression = params.expression;
   if (!expression) return { ok: false, error: "expression required" };
+  // CDP Runtime.evaluate (same primitive OpenCode Browse uses) avoids the page's
+  // Content Security Policy, which would reject new Function()/eval in the page.
+  const target = { tabId: realId };
   try {
-    const [res] = await chrome.scripting.executeScript({
-      target: { tabId: realId },
-      func: (code) => {
-        const serialize = (value) => {
-          const seen = new WeakSet();
-          const walk = (v, depth) => {
-            if (v === null) return null;
-            if (v === undefined) return null;
-            if (typeof v === "string" || typeof v === "boolean") return v;
-            if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
-            if (typeof v === "bigint") return v + "n";
-            if (typeof v === "symbol") return v.toString();
-            if (typeof v === "function") return "[Function " + (v.name || "anonymous") + "]";
-            if (depth > 25) return "[…]";
-            if (typeof v === "object") {
-              if (seen.has(v)) return "[Circular]";
-              seen.add(v);
-              if (v instanceof Error) return { name: v.name, message: v.message };
-              if (v instanceof Date) return Number.isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
-              if (typeof v.nodeType === "number" && typeof v.nodeName === "string") {
-                return "<" + String(v.localName || v.nodeName).toLowerCase() + (v.id ? "#" + v.id : "") + ">";
-              }
-              const out = Array.isArray(v) ? [] : {};
-              for (const key of Object.keys(v).slice(0, 1000)) {
-                try { out[key] = walk(v[key], depth + 1); }
-                catch (e) { out[key] = "[Thrown: " + (e && e.message || e) + "]"; }
-              }
-              seen.delete(v);
-              return out;
-            }
-            return String(v);
-          };
-          return walk(value, 0);
-        };
-        try {
-          const fn = new Function('"use strict"; return (' + code + ');');
-          return { ok: true, value: serialize(fn()) };
-        } catch (e) {
-          return { ok: false, error: String(e && e.message || e) };
-        }
-      },
-      args: [expression],
+    await new Promise((resolve, reject) => {
+      chrome.debugger.attach(target, "1.3", () => {
+        const err = chrome.runtime.lastError;
+        if (err) reject(new Error(err.message)); else resolve();
+      });
     });
-    return (res && res.result) || { ok: false, error: "no eval result" };
+    try {
+      const out = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      });
+      if (out.exceptionDetails) {
+        return { ok: false, error: out.exceptionDetails.text || "evaluation failed" };
+      }
+      const value = out.result && ("value" in out.result ? out.result.value : out.result.description);
+      return { ok: true, value: value === undefined ? null : value };
+    } finally {
+      await new Promise((resolve) => {
+        chrome.debugger.detach(target, () => { void chrome.runtime.lastError; resolve(); });
+      });
+    }
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }

@@ -16,20 +16,20 @@ import (
 // ---- state ----
 
 type ExtensionConn struct {
-	conn   *websocket.Conn
-	mu     sync.Mutex
-	paired bool
+	conn    *websocket.Conn
+	mu      sync.Mutex
+	paired  bool
 	browser string
 }
 
 type Server struct {
-	port       int
-	configDir  string
-	mu         sync.Mutex
-	ext        *ExtensionConn
+	port        int
+	configDir   string
+	mu          sync.Mutex
+	ext         *ExtensionConn
 	pairingCode string
-	pending    map[string]chan CommandResult
-	pendingMu  sync.Mutex
+	pending     map[string]chan CommandResult
+	pendingMu   sync.Mutex
 }
 
 type CommandResult struct {
@@ -37,22 +37,23 @@ type CommandResult struct {
 	FinalURL string `json:"final_url,omitempty"`
 	Status   int    `json:"status,omitempty"`
 	Error    string `json:"error,omitempty"`
+	Value    any    `json:"value,omitempty"`
 	OK       bool   `json:"ok"`
 }
 
 type Command struct {
-	ID     string          `json:"id"`
-	Action string          `json:"action"`
-	Params map[string]any  `json:"params,omitempty"`
+	ID     string         `json:"id"`
+	Action string         `json:"action"`
+	Params map[string]any `json:"params,omitempty"`
 }
 
 type WSMessage struct {
-	Type   string          `json:"type"` // "command", "result", "pair", "hello"
-	ID     string          `json:"id,omitempty"`
-	Action string          `json:"action,omitempty"`
-	Params map[string]any  `json:"params,omitempty"`
-	Code   string          `json:"code,omitempty"`
-	Result *CommandResult  `json:"result,omitempty"`
+	Type    string         `json:"type"` // "command", "result", "pair", "hello"
+	ID      string         `json:"id,omitempty"`
+	Action  string         `json:"action,omitempty"`
+	Params  map[string]any `json:"params,omitempty"`
+	Code    string         `json:"code,omitempty"`
+	Result  *CommandResult `json:"result,omitempty"`
 	Browser string         `json:"browser,omitempty"`
 	Error   string         `json:"error,omitempty"`
 }
@@ -90,7 +91,7 @@ func generateCode() string {
 	for i := range b {
 		b[i] = byte((t >> (i * 8)) & 0xFF)
 	}
-	return fmt.Sprintf("%06d", int(b[0])<<16|int(b[1])<<8|int(b[2]) % 1000000)
+	return fmt.Sprintf("%06d", int(b[0])<<16|int(b[1])<<8|int(b[2])%1000000)
 }
 
 func (s *Server) Run() error {
@@ -98,6 +99,8 @@ func (s *Server) Run() error {
 	mux.HandleFunc("/ws", s.handleWS)
 	mux.HandleFunc("/fetch", s.handleFetch)
 	mux.HandleFunc("/handoff", s.handleHandoff)
+	mux.HandleFunc("/tabs", s.handleTabs)
+	mux.HandleFunc("/eval", s.handleEval)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/pair", s.handlePair)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -157,11 +160,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			log.Printf("ws read error: %v", err)
 			break
 		}
-			if msg.Type == "ping" {
-				// keepalive from extension, ignore
-				continue
-			}
-			if msg.Type == "result" {
+		if msg.Type == "ping" {
+			// keepalive from extension, ignore
+			continue
+		}
+		if msg.Type == "result" {
 			s.pendingMu.Lock()
 			ch, ok := s.pending[msg.ID]
 			if ok {
@@ -318,6 +321,103 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ---- generic tab-scoped command plumbing (extracted from OpenCode Browse) ----
+
+// sendCommand dispatches one command to the paired extension and waits for its result.
+// Every browser primitive uses it, so timeouts and pending cleanup behave the same way.
+func (s *Server) sendCommand(action string, params map[string]any, timeoutMs int) (CommandResult, error) {
+	s.mu.Lock()
+	ext := s.ext
+	s.mu.Unlock()
+	if ext == nil {
+		return CommandResult{}, fmt.Errorf("no extension connected. Ensure the browser-api extension is installed and paired.")
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 30000
+	}
+	id := fmt.Sprintf("cmd-%d", time.Now().UnixNano())
+	ch := make(chan CommandResult, 1)
+	s.pendingMu.Lock()
+	s.pending[id] = ch
+	s.pendingMu.Unlock()
+	defer func() {
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
+	}()
+
+	ext.mu.Lock()
+	err := ext.conn.WriteJSON(WSMessage{Type: "command", ID: id, Action: action, Params: params})
+	ext.mu.Unlock()
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("write failed: %w", err)
+	}
+	select {
+	case res := <-ch:
+		return res, nil
+	case <-time.After(time.Duration(timeoutMs+5000) * time.Millisecond):
+		return CommandResult{}, fmt.Errorf("timeout waiting for extension")
+	}
+}
+
+// handleTabs gives clients persistent, background tabs so commands can be chained.
+func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		Action  string `json:"action"`
+		URL     string `json:"url"`
+		TabID   any    `json:"tab_id"`
+		Timeout int    `json:"timeout_ms"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if req.Action == "" {
+		req.Action = "list"
+	}
+	res, err := s.sendCommand("tabs", map[string]any{
+		"action": req.Action, "url": req.URL, "tab_id": req.TabID,
+	}, req.Timeout)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": res.OK, "tabs": res.Value, "error": res.Error})
+}
+
+// handleEval runs a JS expression in a held tab and returns a JSON-safe value.
+func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		TabID      any    `json:"tab_id"`
+		Expression string `json:"expression"`
+		Timeout    int    `json:"timeout_ms"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if req.Expression == "" {
+		writeJSON(w, map[string]any{"ok": false, "error": "expression required"})
+		return
+	}
+	res, err := s.sendCommand("eval", map[string]any{
+		"tab_id": req.TabID, "expression": req.Expression,
+	}, req.Timeout)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": res.OK, "value": res.Value, "error": res.Error})
+}
+
 // ---- helpers ----
 
 func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
@@ -379,9 +479,9 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	select {
 	case res := <-ch:
 		writeJSON(w, map[string]any{
-			"ok":       res.OK,
-			"outcome":  res.HTML, // reuse field for outcome
-			"error":    res.Error,
+			"ok":      res.OK,
+			"outcome": res.HTML, // reuse field for outcome
+			"error":   res.Error,
 		})
 	case <-time.After(300 * time.Second):
 		s.pendingMu.Lock()

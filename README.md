@@ -85,6 +85,41 @@ curl -X POST http://127.0.0.1:19999/fetch \
 - **Status check** (is the extension connected?)
 - **Pairing** (one-time setup)
 
+## Browser control primitives
+
+The relay also exposes tab-scoped primitives, extracted from
+[OpenCode Browse](https://github.com/anomalyco/browse) (MIT). They are the base
+for building site-specific tools without owning another browser:
+
+```bash
+# Persistent background tabs (chained commands, not closed after each fetch)
+curl -X POST http://127.0.0.1:19999/tabs \
+  -H 'Content-Type: application/json' \
+  -d '{"action":"open","url":"https://example.com"}'
+curl -X POST http://127.0.0.1:19999/tabs \
+  -H 'Content-Type: application/json' -d '{"action":"list"}'
+
+# JS eval in a held tab; result is JSON-safe and bounded
+curl -X POST http://127.0.0.1:19999/eval \
+  -H 'Content-Type: application/json' \
+  -d '{"tab_id":"<from tabs.open>","expression":"document.title"}'
+```
+
+`/fetch` stays backward compatible and is now a composition of these primitives:
+a temporary held tab, load, extract, handoff if needed, close.
+
+Python client:
+
+```python
+from browser_api import tabs, eval_js
+
+tab = tabs("open", url="https://example.com")["tabs"][0]["tab_id"]
+print(eval_js(tab, "document.title")["value"])
+```
+
+Reload the unpacked extension after upgrading: new commands are announced by the
+service worker. The JSON-safe result serializer is adapted from Browse's
+`browse-page/src/eval.rs`; no site-specific selectors are included here.
 ## What's NOT included (by design)
 
 Screenshots, recordings, network capture, tab groups, CDP-level control, webmcp.

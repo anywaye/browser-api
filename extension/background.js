@@ -130,6 +130,12 @@ async function handleCommand(msg) {
     } else if (action === "handoff") {
       const result = await doHandoff(params || {});
       await sendResult(id, result);
+    } else if (action === "tabs") {
+      const result = await doTabs(params || {});
+      await sendResult(id, result);
+    } else if (action === "eval") {
+      const result = await doEval(params || {});
+      await sendResult(id, result);
     } else {
       await sendResult(id, { ok: false, error: "unknown action: " + action });
     }
@@ -138,6 +144,95 @@ async function handleCommand(msg) {
   }
 }
 
+// Persistent tabs: a client can open a tab once, then run several commands in it.
+// Tabs are background tabs so the user's browsing is not interrupted.
+const heldTabs = new Map();
+
+async function doTabs(params) {
+  const action = params.action || "list";
+  if (action === "open") {
+    const url = params.url || "about:blank";
+    const tab = await chrome.tabs.create({ url, active: false });
+    heldTabs.set(String(tab.id), tab.id);
+    return { ok: true, tabs: [{ tab_id: String(tab.id), url, title: "" }] };
+  }
+  if (action === "close") {
+    const id = String(params.tab_id ?? "");
+    const realId = heldTabs.get(id);
+    if (realId !== undefined) {
+      try { await chrome.tabs.remove(realId); } catch (e) {}
+      heldTabs.delete(id);
+      return { ok: true, tabs: [] };
+    }
+    return { ok: false, error: "unknown tab_id" };
+  }
+  const list = [];
+  for (const [id, realId] of heldTabs) {
+    try {
+      const tab = await chrome.tabs.get(realId);
+      list.push({ tab_id: id, url: tab.url || "", title: tab.title || "" });
+    } catch (e) {
+      heldTabs.delete(id);
+    }
+  }
+  return { ok: true, tabs: list };
+}
+
+async function doEval(params) {
+  const id = String(params.tab_id ?? "");
+  const realId = heldTabs.get(id);
+  if (realId === undefined) return { ok: false, error: "unknown tab_id; open it with tabs.open first" };
+  const expression = params.expression;
+  if (!expression) return { ok: false, error: "expression required" };
+  try {
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId: realId },
+      func: (code) => {
+        const serialize = (value) => {
+          const seen = new WeakSet();
+          const walk = (v, depth) => {
+            if (v === null) return null;
+            if (v === undefined) return null;
+            if (typeof v === "string" || typeof v === "boolean") return v;
+            if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
+            if (typeof v === "bigint") return v + "n";
+            if (typeof v === "symbol") return v.toString();
+            if (typeof v === "function") return "[Function " + (v.name || "anonymous") + "]";
+            if (depth > 25) return "[…]";
+            if (typeof v === "object") {
+              if (seen.has(v)) return "[Circular]";
+              seen.add(v);
+              if (v instanceof Error) return { name: v.name, message: v.message };
+              if (v instanceof Date) return Number.isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
+              if (typeof v.nodeType === "number" && typeof v.nodeName === "string") {
+                return "<" + String(v.localName || v.nodeName).toLowerCase() + (v.id ? "#" + v.id : "") + ">";
+              }
+              const out = Array.isArray(v) ? [] : {};
+              for (const key of Object.keys(v).slice(0, 1000)) {
+                try { out[key] = walk(v[key], depth + 1); }
+                catch (e) { out[key] = "[Thrown: " + (e && e.message || e) + "]"; }
+              }
+              seen.delete(v);
+              return out;
+            }
+            return String(v);
+          };
+          return walk(value, 0);
+        };
+        try {
+          const fn = new Function('"use strict"; return (' + code + ');');
+          return { ok: true, value: serialize(fn()) };
+        } catch (e) {
+          return { ok: false, error: String(e && e.message || e) };
+        }
+      },
+      args: [expression],
+    });
+    return (res && res.result) || { ok: false, error: "no eval result" };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
 async function extractHtml(tabId, selector) {
   const [res] = await chrome.scripting.executeScript({
     target: { tabId },

@@ -122,4 +122,38 @@ def handoff(tab_id=None, message="Please complete the action, then click Continu
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-__all__ = ["fetch", "status", "pair", "handoff", "ensure_relay", "DEFAULT_PORT"]
+def tabs(action="list", *, url=None, tab_id=None, timeout_ms=30000, port=None):
+    """Open, list or close persistent background tabs. Returns {ok, tabs, error}."""
+    ensure_relay(port)
+    payload = {"action": action, "timeout_ms": timeout_ms}
+    if url is not None:
+        payload["url"] = url
+    if tab_id is not None:
+        payload["tab_id"] = tab_id
+    req = urllib.request.Request(
+        f"{_base_url(port)}/tabs", data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_ms / 1000 + 10) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def eval_js(tab_id, expression, *, timeout_ms=30000, port=None):
+    """Run a JS expression in a held tab; returns a JSON-safe {ok, value, error}."""
+    ensure_relay(port)
+    payload = {"tab_id": tab_id, "expression": expression, "timeout_ms": timeout_ms}
+    req = urllib.request.Request(
+        f"{_base_url(port)}/eval", data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_ms / 1000 + 10) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+__all__ = ["fetch", "status", "pair", "handoff", "tabs", "eval_js", "ensure_relay", "DEFAULT_PORT"]

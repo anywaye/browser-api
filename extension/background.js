@@ -86,14 +86,13 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     await detachTab(tabId).catch(() => {});
   }
 });
-void restoreAttachments();
-
 async function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
   const port = await getPort();
   const code = await getPairingCode();
+  const token = await getToken();
   const url = `ws://127.0.0.1:${port}/ws`;
 
   try {
@@ -103,10 +102,9 @@ async function connect() {
     return;
   }
 
-  ws.onopen = async () => {
+  ws.onopen = () => {
     reconnectDelay = 1000;
     const browser = navigator.userAgent.includes("Edg") ? "Edge" : "Chrome";
-    const token = await getToken();
     const hello = {
       type: "hello", browser,
       protocol: PROTOCOL,
@@ -725,3 +723,5 @@ async function doHandoff(params) {
 }
 
 connect();
+
+void restoreAttachments();

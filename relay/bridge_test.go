@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,14 +20,18 @@ func TestFetchBridge(t *testing.T) {
 
 	// Connect as extension
 	wsURL := "ws://127.0.0.1:20099/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	header := http.Header{"Origin": []string{"chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, header)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
 
-	// send hello
-	conn.WriteJSON(WSMessage{Type: "hello", Browser: "Chrome"})
+	if err := os.WriteFile(tokenPath(srv.configDir), []byte("test-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// hello now requires a paired token
+	conn.WriteJSON(WSMessage{Type: "hello", Browser: "Chrome", Token: "test-token"})
 
 	// listen for commands
 	go func() {

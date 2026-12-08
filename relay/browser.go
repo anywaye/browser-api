@@ -48,6 +48,7 @@ func (s *Server) handleNavigate(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Client    string `json:"client"`
+		Browser   string `json:"browser"`
 		TabID     any    `json:"tab_id"`
 		URL       string `json:"url"`
 		WaitUntil string `json:"wait_until"`
@@ -65,7 +66,7 @@ func (s *Server) handleNavigate(w http.ResponseWriter, r *http.Request) {
 		req.WaitUntil = "load"
 	}
 	res, err := s.sendCommand("navigate", map[string]any{
-		"client": req.Client, "tab_id": req.TabID,
+		"client": req.Client, "browser": req.Browser, "tab_id": req.TabID,
 		"url": req.URL, "wait_until": req.WaitUntil, "timeout_ms": req.Timeout,
 	}, req.Timeout)
 	if err != nil {
@@ -83,6 +84,7 @@ func (s *Server) handleWaitFor(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Client   string `json:"client"`
+		Browser  string `json:"browser"`
 		TabID    any    `json:"tab_id"`
 		Selector string `json:"selector"`
 		Text     string `json:"text"`
@@ -93,7 +95,7 @@ func (s *Server) handleWaitFor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.sendCommand("wait_for", map[string]any{
-		"client": req.Client, "tab_id": req.TabID,
+		"client": req.Client, "browser": req.Browser, "tab_id": req.TabID,
 		"selector": req.Selector, "text": req.Text, "timeout_ms": req.Timeout,
 	}, req.Timeout)
 	if err != nil {
@@ -110,16 +112,25 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Client  string `json:"client"`
-		TabID   any    `json:"tab_id"`
-		Timeout int    `json:"timeout_ms"`
+		Client      string `json:"client"`
+		Browser     string `json:"browser"`
+		TabID       any    `json:"tab_id"`
+		Within      string `json:"within"`
+		Find        string `json:"find"`
+		Depth       int    `json:"depth"`
+		Context     int    `json:"context"`
+		Limit       int    `json:"limit"`
+		Interactive bool   `json:"interactive"`
+		Timeout     int    `json:"timeout_ms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
 		return
 	}
 	res, err := s.sendCommand("snapshot", map[string]any{
-		"client": req.Client, "tab_id": req.TabID,
+		"client": req.Client, "browser": req.Browser, "tab_id": req.TabID,
+		"within": req.Within, "find": req.Find, "depth": req.Depth,
+		"context": req.Context, "limit": req.Limit, "interactive": req.Interactive,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -135,12 +146,14 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Client  string `json:"client"`
-		TabID   any    `json:"tab_id"`
-		Action  string `json:"action"`
-		Ref     string `json:"ref"`
-		Value   string `json:"value"`
-		Timeout int    `json:"timeout_ms"`
+		Client     string `json:"client"`
+		Browser    string `json:"browser"`
+		TabID      any    `json:"tab_id"`
+		Action     string `json:"action"`
+		Ref        string `json:"ref"`
+		Value      string `json:"value"`
+		Generation string `json:"generation"`
+		Timeout    int    `json:"timeout_ms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
@@ -151,8 +164,9 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.sendCommand("input", map[string]any{
-		"client": req.Client, "tab_id": req.TabID,
+		"client": req.Client, "browser": req.Browser, "tab_id": req.TabID,
 		"action": req.Action, "ref": req.Ref, "value": req.Value,
+		"generation": req.Generation,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -169,6 +183,7 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Client   string `json:"client"`
+		Browser  string `json:"browser"`
 		TabID    any    `json:"tab_id"`
 		Format   string `json:"format"`
 		Quality  int    `json:"quality"`
@@ -183,7 +198,7 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 		req.Format = "png"
 	}
 	res, err := s.sendCommand("screenshot", map[string]any{
-		"client": clientParam(req.Client), "tab_id": req.TabID,
+		"client": clientParam(req.Client), "browser": req.Browser, "tab_id": req.TabID,
 		"format": req.Format, "quality": req.Quality, "full_page": req.FullPage,
 	}, req.Timeout)
 	if err != nil {
@@ -201,6 +216,7 @@ func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Client  string `json:"client"`
+		Browser string `json:"browser"`
 		TabID   any    `json:"tab_id"`
 		Action  string `json:"action"`
 		Timeout int    `json:"timeout_ms"`
@@ -210,7 +226,7 @@ func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.sendCommand("console", map[string]any{
-		"client": clientParam(req.Client), "tab_id": req.TabID, "action": req.Action,
+		"client": clientParam(req.Client), "browser": req.Browser, "tab_id": req.TabID, "action": req.Action,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -227,6 +243,7 @@ func (s *Server) handleNetwork(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Client  string `json:"client"`
+		Browser string `json:"browser"`
 		TabID   any    `json:"tab_id"`
 		Action  string `json:"action"`
 		Timeout int    `json:"timeout_ms"`
@@ -236,7 +253,7 @@ func (s *Server) handleNetwork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.sendCommand("network", map[string]any{
-		"client": clientParam(req.Client), "tab_id": req.TabID, "action": req.Action,
+		"client": clientParam(req.Client), "browser": req.Browser, "tab_id": req.TabID, "action": req.Action,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})

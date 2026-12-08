@@ -122,8 +122,8 @@ def handoff(tab_id=None, message="Please complete the action, then click Continu
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-def tabs(action="list", *, url=None, tab_id=None, profile=None, timeout_ms=30000, port=None):
-    """Open, list or close persistent background tabs. profile='isolated' uses incognito."""
+def tabs(action="list", *, url=None, tab_id=None, profile=None, read_only=False, timeout_ms=30000, port=None):
+    """Open/list/close tabs. profile='isolated' uses incognito; read_only refuses input."""
     ensure_relay(port)
     payload = {"action": action, "timeout_ms": timeout_ms}
     if url is not None:
@@ -132,6 +132,8 @@ def tabs(action="list", *, url=None, tab_id=None, profile=None, timeout_ms=30000
         payload["tab_id"] = tab_id
     if profile is not None:
         payload["profile"] = profile
+    if read_only:
+        payload["read_only"] = True
     req = urllib.request.Request(
         f"{_base_url(port)}/tabs", data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST",
@@ -186,16 +188,21 @@ def wait_for(tab_id, *, client="default", selector=None, text=None, timeout_ms=3
                  timeout_ms / 1000 + 10)
 
 
-def snapshot(tab_id, *, client="default", timeout_ms=30000, port=None):
-    """Return a bounded DOM outline with stable element refs."""
-    return _post("/snapshot", {"client": client, "tab_id": tab_id, "timeout_ms": timeout_ms, "port": port},
+def snapshot(tab_id, *, client="default", within=None, find=None, depth=12, context=1,
+             limit=120, interactive=False, timeout_ms=30000, port=None):
+    """Return a bounded role/name outline with stable refs and a generation."""
+    return _post("/snapshot", {"client": client, "tab_id": tab_id, "within": within,
+                               "find": find, "depth": depth, "context": context,
+                               "limit": limit, "interactive": interactive,
+                               "timeout_ms": timeout_ms, "port": port},
                  timeout_ms / 1000 + 10)
 
 
-def input(tab_id, action, *, client="default", ref=None, value=None, timeout_ms=30000, port=None):
-    """Act on one snapshot ref: click, fill, type, press or select."""
+def input(tab_id, action, *, client="default", ref=None, value=None, generation=None, timeout_ms=30000, port=None):
+    """Act on one snapshot ref; pass generation to detect stale refs."""
     return _post("/input", {"client": client, "tab_id": tab_id, "action": action,
-                            "ref": ref, "value": value, "timeout_ms": timeout_ms, "port": port},
+                            "ref": ref, "value": value, "generation": generation,
+                            "timeout_ms": timeout_ms, "port": port},
                  timeout_ms / 1000 + 10)
 
 

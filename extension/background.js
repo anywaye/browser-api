@@ -66,6 +66,28 @@ async function getPairingCode() {
   return code || null;
 }
 
+async function getToken() {
+  const { token } = await chrome.storage.local.get("token");
+  return token || null;
+}
+
+// Idle cleanup: close agent-created tabs nobody has touched in 15 minutes.
+// Tabs the user pinned or pulled out of the group are left alone.
+chrome.alarms.create("browser-api-cleanup", { periodInMinutes: 2 });
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name !== "browser-api-cleanup") return;
+  const cutoff = Date.now() - 15 * 60 * 1000;
+  for (const [key, tabId] of Array.from(heldTabs)) {
+    const meta = heldMeta.get(key) || {};
+    if ((meta.touched || 0) > cutoff) continue;
+    try { await chrome.tabs.remove(tabId); } catch (e) {}
+    heldTabs.delete(key);
+    heldMeta.delete(key);
+    await detachTab(tabId).catch(() => {});
+  }
+});
+void restoreAttachments();
+
 async function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
@@ -84,12 +106,15 @@ async function connect() {
   ws.onopen = async () => {
     reconnectDelay = 1000;
     const browser = navigator.userAgent.includes("Edg") ? "Edge" : "Chrome";
+    const token = await getToken();
     const hello = {
       type: "hello", browser,
       protocol: PROTOCOL,
       capabilities: CAPABILITIES,
     };
-    if (code) {
+    if (token) {
+      hello.token = token;
+    } else if (code) {
       hello.type = "pair";
       hello.code = code;
     }
@@ -100,10 +125,18 @@ async function connect() {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
     if (msg.type === "ping") return;
+    if (msg.type === "paired") {
+      await chrome.storage.local.set({ token: msg.token });
+      await chrome.storage.local.remove("pairingCode");
+      return;
+    }
     if (msg.type === "command") {
       await handleCommand(msg);
     } else if (msg.type === "error") {
       console.error("relay error:", msg.error);
+      if (/pairing required|invalid pairing code/.test(msg.error || "")) {
+        await chrome.storage.local.remove("token");
+      }
     }
   };
 
@@ -179,6 +212,7 @@ async function handleCommand(msg) {
 // Tabs are background tabs so the user's browsing is not interrupted.
 // Keys are namespaced by client so several consumers can share one extension.
 const heldTabs = new Map();
+const heldMeta = new Map();
 
 function tabKey(client, id) {
   const s = String(id ?? "");
@@ -190,16 +224,52 @@ function tabKey(client, id) {
 // borrow an existing attach instead of fighting another debugger for the tab.
 const attachedTabs = new Set();
 
+const ATTACHED_KEY = "browserApiAttached";
+
+async function persistAttached() {
+  await chrome.storage.local.set({ [ATTACHED_KEY]: Array.from(attachedTabs) });
+}
+
+async function restoreAttachments() {
+  const { [ATTACHED_KEY]: ids } = await chrome.storage.local.get(ATTACHED_KEY);
+  for (const tabId of ids || []) {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (!tab) { attachedTabs.delete(tabId); continue; }
+    try {
+      await new Promise((resolve, reject) => {
+        chrome.debugger.attach({ tabId }, "1.3", () => {
+          const err = chrome.runtime.lastError;
+          if (err) reject(new Error(err.message)); else resolve();
+        });
+      });
+      attachedTabs.add(tabId);
+    } catch (e) {
+      if (/already attached/i.test(String(e && e.message || e))) attachedTabs.add(tabId);
+      else attachedTabs.delete(tabId);
+    }
+  }
+  await persistAttached();
+}
+
 async function ensureAttached(tabId) {
   const target = { tabId };
   if (attachedTabs.has(tabId)) return target;
-  await new Promise((resolve, reject) => {
-    chrome.debugger.attach(target, "1.3", () => {
-      const err = chrome.runtime.lastError;
-      if (err) reject(new Error(err.message)); else resolve();
+  try {
+    await new Promise((resolve, reject) => {
+      chrome.debugger.attach(target, "1.3", () => {
+        const err = chrome.runtime.lastError;
+        if (err) reject(new Error(err.message)); else resolve();
+      });
     });
-  });
+  } catch (e) {
+    const message = String(e && e.message || e);
+    if (/already attached/i.test(message)) {
+      throw new Error("Another debugger (DevTools or another extension) is attached to this tab. Close it, then retry.");
+    }
+    throw e;
+  }
   attachedTabs.add(tabId);
+  await persistAttached();
   return target;
 }
 
@@ -209,6 +279,7 @@ async function detachTab(tabId) {
     chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; resolve(); });
   });
   attachedTabs.delete(tabId);
+  await persistAttached();
 }
 
 async function withDebugger(tabId, fn) {
@@ -240,6 +311,13 @@ async function doTabs(params) {
     });
     const key = tabKey(client, tab.id);
     heldTabs.set(key, tab.id);
+    heldMeta.set(key, { readOnly: !!params.read_only, touched: Date.now(), client });
+    try {
+      const group = await chrome.tabs.group({ tabIds: [tab.id] });
+      await chrome.tabGroups.update(group, { title: "browser-api/" + client, collapsed: true });
+    } catch (e) {
+      // tabGroups may be unavailable in some browsers; tabs still work.
+    }
     return { ok: true, tabs: [{ tab_id: key, url, title: "" }] };
   }
   if (action === "close") {
@@ -248,6 +326,7 @@ async function doTabs(params) {
     if (realId !== undefined) {
       try { await chrome.tabs.remove(realId); } catch (e) {}
       heldTabs.delete(key);
+      heldMeta.delete(key);
       return { ok: true, tabs: [] };
     }
     return { ok: false, error: "unknown tab_id" };
@@ -278,9 +357,8 @@ async function doEval(params) {
 }
 
 async function doNavigate(params) {
-  const key = tabKey(params.client, params.tab_id);
-  const realId = heldTabs.get(key);
-  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  let realId;
+  try { realId = resolveTab(params); } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   if (!params.url) return { ok: false, error: "url required" };
   try {
     const tab = await chrome.tabs.update(realId, { url: params.url });
@@ -300,9 +378,8 @@ async function doNavigate(params) {
 }
 
 async function doWaitFor(params) {
-  const key = tabKey(params.client, params.tab_id);
-  const realId = heldTabs.get(key);
-  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  let realId;
+  try { realId = resolveTab(params); } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   const timeout = params.timeout_ms || 30000;
   let expression;
   if (params.selector) {
@@ -327,20 +404,70 @@ async function doWaitFor(params) {
 }
 
 async function doSnapshot(params) {
-  const key = tabKey(params.client, params.tab_id);
-  const realId = heldTabs.get(key);
-  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  let realId;
+  try { realId = resolveTab(params); } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  const opts = {
+    depth: params.depth || 12,
+    within: params.within || null,
+    interactive: !!params.interactive,
+    find: params.find || null,
+    context: params.context || 1,
+    limit: params.limit || 120,
+  };
   const expression = `(() => {
-    const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[contenteditable="true"]')).slice(0, 200);
-    return els.map((el, i) => {
-      const ref = 'e' + i;
-      el.setAttribute('data-ba-ref', ref);
-      return { ref, tag: el.tagName.toLowerCase(), text: String(el.innerText || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 160), href: el.href || '' };
-    });
+    const opts = ${JSON.stringify(opts)};
+    const root = opts.within ? document.querySelector(opts.within) : document;
+    if (!root) return { generation: null, entries: [], error: 'within selector not found' };
+    const generation = String(Date.now());
+    window.__browserApiGen = generation;
+    const interactive = 'a,button,input,textarea,select,[role], [contenteditable="true"]';
+    const structural = 'a,button,input,textarea,select,[role],h1,h2,h3,h4,h5,h6,p,li,article,section,label,[data-testid]';
+    const selector = opts.interactive ? interactive : structural;
+    let els = Array.from(root.querySelectorAll(selector));
+    if (opts.find) {
+      const needle = opts.find.toLowerCase();
+      els = els.filter((el) => (el.innerText || el.value || '').toLowerCase().includes(needle));
+      if (opts.context > 0) {
+        const keep = new Set(els);
+        for (const el of Array.from(keep)) {
+          let node = el.parentElement;
+          for (let i = 0; i < opts.context && node; i++, node = node.parentElement) keep.add(node);
+        }
+        els = Array.from(keep).filter((el) => el.matches(selector));
+      }
+    }
+    els = els.slice(0, opts.limit);
+    const depthOf = (el) => {
+      let d = 0, node = el;
+      while (node && node !== document.documentElement) { d++; node = node.parentElement; }
+      return d;
+    };
+    const roleOf = (el) => {
+      const explicit = el.getAttribute('role');
+      if (explicit) return explicit;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'a') return 'link';
+      if (tag === 'button') return 'button';
+      if (tag === 'input') return el.type === 'checkbox' ? 'checkbox' : 'textbox';
+      if (tag === 'textarea' || tag === 'select') return 'textbox';
+      if (/^h[1-6]$/.test(tag)) return 'heading';
+      if (tag === 'li') return 'listitem';
+      return tag;
+    };
+    const nameOf = (el) => String(el.getAttribute('aria-label') || el.title || el.innerText || el.value || el.alt || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+    const base = root === document ? 0 : depthOf(root);
+    return {
+      generation,
+      entries: els.map((el, i) => {
+        const ref = 'e' + i;
+        el.setAttribute('data-ba-ref', ref);
+        return { ref, role: roleOf(el), name: nameOf(el), depth: Math.max(0, depthOf(el) - base), tag: el.tagName.toLowerCase() };
+      }),
+    };
   })()`;
   try {
     const value = await cdpEval(realId, expression);
-    return { ok: true, value: value || [] };
+    return { ok: true, value: value || { generation: null, entries: [] } };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }
@@ -348,18 +475,27 @@ async function doSnapshot(params) {
 
 async function doInput(params) {
   const key = tabKey(params.client, params.tab_id);
-  const realId = heldTabs.get(key);
-  if (realId === undefined) return { ok: false, error: "unknown tab_id" };
+  let realId;
+  try {
+    realId = resolveTab(params, { write: true });
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
   const action = params.action;
   const allowed = ["click", "fill", "type", "press", "select"];
   if (!allowed.includes(action)) return { ok: false, error: "unsupported input action" };
   const ref = JSON.stringify(String(params.ref || ""));
   const value = JSON.stringify(String(params.value || ""));
+  const generation = JSON.stringify(String(params.generation || ""));
   const expression = `(() => {
+    if (${generation} && window.__browserApiGen && ${generation} !== window.__browserApiGen) {
+      return { ok: false, error: 'STALE_REF: page changed since snapshot' };
+    }
     const el = document.querySelector('[data-ba-ref=' + ${ref.replace(/"/g, "'")} + ']');
-    if (!el) return { ok: false, error: 'stale or unknown ref' };
+    if (!el) return { ok: false, error: 'STALE_REF: ref not found' };
     const a = ${JSON.stringify(action)};
     const v = ${value};
+    const before = location.href;
     if (a === 'click') el.click();
     else if (a === 'fill' || a === 'type' || a === 'select') {
       if ('value' in el) el.value = v;
@@ -369,10 +505,21 @@ async function doInput(params) {
       el.dispatchEvent(new KeyboardEvent('keydown', { key: v, bubbles: true }));
       el.dispatchEvent(new KeyboardEvent('keyup', { key: v, bubbles: true }));
     }
-    return { ok: true };
+    return { ok: true, before, action: a };
   })()`;
   try {
-    return await cdpEval(realId, expression);
+    const result = await cdpEval(realId, expression);
+    if (!result || !result.ok) return result || { ok: false, error: "no input result" };
+    let after = result.before;
+    let navigated = false;
+    for (let i = 0; i < 15; i++) {
+      try {
+        after = await cdpEval(realId, "location.href");
+        if (after !== result.before) { navigated = true; break; }
+      } catch (e) { navigated = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return { ok: true, value: { action: result.action, navigated, url: after } };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }
@@ -394,10 +541,14 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   cdpEvents.set(key, list);
 });
 
-function resolveTab(params) {
+function resolveTab(params, { write = false } = {}) {
   const key = tabKey(params.client, params.tab_id);
   const realId = heldTabs.get(key);
   if (realId === undefined) throw new Error("unknown tab_id; open it with tabs.open first");
+  const meta = heldMeta.get(key) || {};
+  if (write && meta.readOnly) throw new Error("READ_ONLY: this tab refuses input commands");
+  meta.touched = Date.now();
+  heldMeta.set(key, meta);
   return realId;
 }
 

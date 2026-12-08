@@ -122,7 +122,7 @@ curl -X POST http://127.0.0.1:19999/wait_for \
   -H 'Content-Type: application/json' \
   -d '{"client":"reach","tab_id":"<id>","selector":"h1"}'
 
-# Bounded DOM outline with stable element refs
+# Bounded role/name outline with stable element refs and a generation
 curl -X POST http://127.0.0.1:19999/snapshot \
   -H 'Content-Type: application/json' \
   -d '{"client":"reach","tab_id":"<id>"}'
@@ -154,6 +154,21 @@ curl -X POST http://127.0.0.1:19999/screenshot \
 
 Python client: `console()`, `network()`, `screenshot()`.
 
+### Security and sessions
+
+The relay accepts extension WebSocket connections only from `chrome-extension://`
+origins (optionally restricted with `BROWSER_API_EXTENSION_ORIGINS`), validates
+loopback `Host` headers and `Sec-Fetch-Site`. Pairing exchanges a one-time code
+for a random 32-byte token stored at `~/.config/browser-api/token` (0600);
+every later hello must present it. Codes are created with `crypto/rand`, not
+time-derived.
+
+Several browsers can be paired at once: the relay keys connections by browser
+name, and commands accept `browser` to select one. Held tabs are grouped under
+`browser-api/<client>` and closed after 15 minutes idle; `read_only: true` on
+`tabs.open` makes a tab refuse all input commands. Debugger attachments survive
+service-worker restarts, and conflicts with DevTools or another extension
+produce a clear error.
 ### Real browser vs isolated profile
 
 `tabs.open` accepts `profile: "isolated"`, which opens the tab in Chrome's

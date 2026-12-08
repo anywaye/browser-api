@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ type Server struct {
 	configDir   string
 	mu          sync.Mutex
 	ext         *ExtensionConn
+	exts        map[string]*ExtensionConn
 	pairingCode string
 	pending     map[string]chan CommandResult
 	pendingMu   sync.Mutex
@@ -60,11 +62,14 @@ type WSMessage struct {
 	Code         string         `json:"code,omitempty"`
 	Result       *CommandResult `json:"result,omitempty"`
 	Browser      string         `json:"browser,omitempty"`
+	Token        string         `json:"token,omitempty"`
 	Error        string         `json:"error,omitempty"`
 }
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: func(r *http.Request) bool {
+		return validateExtensionOrigin(r.Header.Get("Origin"))
+	},
 }
 
 func NewServer(port int, configDir string) *Server {
@@ -72,6 +77,7 @@ func NewServer(port int, configDir string) *Server {
 		port:      port,
 		configDir: configDir,
 		pending:   make(map[string]chan CommandResult),
+		exts:      make(map[string]*ExtensionConn),
 	}
 	s.loadPairingCode()
 	return s
@@ -88,34 +94,34 @@ func (s *Server) loadPairingCode() {
 	os.WriteFile(path, []byte(s.pairingCode), 0600)
 }
 
-func generateCode() string {
-	// 6-digit code
-	b := make([]byte, 3)
-	// simple deterministic-ish from time
-	t := time.Now().UnixNano()
-	for i := range b {
-		b[i] = byte((t >> (i * 8)) & 0xFF)
-	}
-	return fmt.Sprintf("%06d", int(b[0])<<16|int(b[1])<<8|int(b[2])%1000000)
-}
+func generateCode() string { return generateRandomCode() }
 
 func (s *Server) Run() error {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", s.handleWS)
-	mux.HandleFunc("/fetch", s.handleFetch)
-	mux.HandleFunc("/handoff", s.handleHandoff)
-	mux.HandleFunc("/tabs", s.handleTabs)
-	mux.HandleFunc("/eval", s.handleEval)
-	mux.HandleFunc("/navigate", s.handleNavigate)
-	mux.HandleFunc("/wait_for", s.handleWaitFor)
-	mux.HandleFunc("/snapshot", s.handleSnapshot)
-	mux.HandleFunc("/input", s.handleInput)
-	mux.HandleFunc("/screenshot", s.handleScreenshot)
-	mux.HandleFunc("/console", s.handleConsole)
-	mux.HandleFunc("/network", s.handleNetwork)
-	mux.HandleFunc("/version", s.handleVersion)
-	mux.HandleFunc("/status", s.handleStatus)
-	mux.HandleFunc("/pair", s.handlePair)
+	wrap := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if err := validateHTTPRequest(r); err != nil {
+				writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("/ws", wrap(s.handleWS))
+	mux.HandleFunc("/fetch", wrap(s.handleFetch))
+	mux.HandleFunc("/handoff", wrap(s.handleHandoff))
+	mux.HandleFunc("/tabs", wrap(s.handleTabs))
+	mux.HandleFunc("/eval", wrap(s.handleEval))
+	mux.HandleFunc("/navigate", wrap(s.handleNavigate))
+	mux.HandleFunc("/wait_for", wrap(s.handleWaitFor))
+	mux.HandleFunc("/snapshot", wrap(s.handleSnapshot))
+	mux.HandleFunc("/input", wrap(s.handleInput))
+	mux.HandleFunc("/screenshot", wrap(s.handleScreenshot))
+	mux.HandleFunc("/console", wrap(s.handleConsole))
+	mux.HandleFunc("/network", wrap(s.handleNetwork))
+	mux.HandleFunc("/version", wrap(s.handleVersion))
+	mux.HandleFunc("/status", wrap(s.handleStatus))
+	mux.HandleFunc("/pair", wrap(s.handlePair))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		w.Write([]byte("ok"))
@@ -144,12 +150,29 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadDeadline(time.Time{})
 
 	if hello.Type == "pair" {
-		if hello.Code != s.pairingCode {
+		if !secretEqual(hello.Code, s.pairingCode) {
 			conn.WriteJSON(WSMessage{Type: "error", Error: "invalid pairing code"})
 			conn.Close()
 			return
 		}
-		// paired
+		token := randomToken()
+		if token == "" || saveToken(s.configDir, token) != nil {
+			conn.WriteJSON(WSMessage{Type: "error", Error: "could not create session token"})
+			conn.Close()
+			return
+		}
+		conn.WriteJSON(WSMessage{Type: "paired", Token: token})
+	} else if hello.Type == "hello" {
+		stored, err := readToken(s.configDir)
+		if err != nil || !secretEqual(hello.Token, stored) {
+			conn.WriteJSON(WSMessage{Type: "error", Error: "pairing required"})
+			conn.Close()
+			return
+		}
+	} else {
+		conn.WriteJSON(WSMessage{Type: "error", Error: "pairing required"})
+		conn.Close()
+		return
 	}
 
 	ext := &ExtensionConn{
@@ -161,10 +184,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	if s.ext != nil && s.ext.conn != nil {
-		s.ext.conn.Close()
+	name := ext.browser
+	if previous := s.exts[name]; previous != nil && previous.conn != nil {
+		previous.conn.Close()
 	}
-	s.ext = ext
+	s.exts[name] = ext
+	if s.ext == nil {
+		s.ext = ext
+	}
 	s.mu.Unlock()
 
 	log.Printf("extension connected: %s", ext.browser)
@@ -199,8 +226,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// cleanup
 	s.mu.Lock()
+	if s.exts[ext.browser] == ext {
+		delete(s.exts, ext.browser)
+	}
 	if s.ext == ext {
 		s.ext = nil
+		for _, other := range s.exts {
+			s.ext = other
+			break
+		}
 	}
 	s.mu.Unlock()
 	conn.Close()
@@ -225,6 +259,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		status["protocol"] = s.ext.protocol
 		status["capabilities"] = s.ext.capabilities
 	}
+	names := []string{}
+	for name := range s.exts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	status["browsers"] = names
 	writeJSON(w, status)
 }
 
@@ -341,14 +381,22 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 
 // ---- generic tab-scoped command plumbing (extracted from OpenCode Browse) ----
 
+const errNotConnected = "browser-api extension is not connected. Check the extension icon, then retry."
+const errUnresponsive = "The browser isn't answering (asleep, frozen or very busy). Wake it or wait a moment, then try again."
+
 // sendCommand dispatches one command to the paired extension and waits for its result.
 // Every browser primitive uses it, so timeouts and pending cleanup behave the same way.
 func (s *Server) sendCommand(action string, params map[string]any, timeoutMs int) (CommandResult, error) {
 	s.mu.Lock()
 	ext := s.ext
+	if name, ok := params["browser"].(string); ok && name != "" {
+		if chosen := s.exts[name]; chosen != nil {
+			ext = chosen
+		}
+	}
 	s.mu.Unlock()
 	if ext == nil {
-		return CommandResult{}, fmt.Errorf("no extension connected. Ensure the browser-api extension is installed and paired.")
+		return CommandResult{}, fmt.Errorf("%s", errNotConnected)
 	}
 	if timeoutMs <= 0 {
 		timeoutMs = 30000
@@ -374,7 +422,7 @@ func (s *Server) sendCommand(action string, params map[string]any, timeoutMs int
 	case res := <-ch:
 		return res, nil
 	case <-time.After(time.Duration(timeoutMs+5000) * time.Millisecond):
-		return CommandResult{}, fmt.Errorf("timeout waiting for extension")
+		return CommandResult{}, fmt.Errorf("%s", errUnresponsive)
 	}
 }
 

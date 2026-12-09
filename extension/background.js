@@ -226,6 +226,20 @@ const heldTabs = new Map();
 const heldMeta = new Map();
 const handoffTabs = new Set();
 
+// A tab the user pins is theirs again: stop tracking and never idle-clean it.
+function forgetTab(tabId) {
+  for (const [key, id] of Array.from(heldTabs)) {
+    if (id === tabId) {
+      heldTabs.delete(key);
+      heldMeta.delete(key);
+    }
+  }
+}
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.pinned === true) forgetTab(tabId);
+});
+chrome.tabs.onRemoved.addListener((tabId) => forgetTab(tabId));
+
 function tabKey(client, id) {
   const s = String(id ?? "");
   if (s.includes(":")) return s;

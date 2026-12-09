@@ -305,13 +305,20 @@ async function doTabs(params) {
     let tab;
     if (params.profile === "isolated") {
       // chrome.tabs.create has no incognito option; create a background incognito window.
-      const win = await new Promise((resolve, reject) => {
-        chrome.windows.create({ url, incognito: true, focused: false }, (created) => {
+      const created = await new Promise((resolve, reject) => {
+        chrome.windows.create({ url, incognito: true, focused: false }, (win) => {
           const err = chrome.runtime.lastError;
-          if (err) reject(new Error(err.message)); else resolve(created);
+          if (err) reject(new Error(err.message)); else resolve(win);
         });
       });
-      tab = win && win.tabs && win.tabs[0];
+      // windows.create does not populate tabs in its callback; ask for them.
+      const populated = await new Promise((resolve, reject) => {
+        chrome.windows.get(created.id, { populate: true }, (win) => {
+          const err = chrome.runtime.lastError;
+          if (err) reject(new Error(err.message)); else resolve(win);
+        });
+      });
+      tab = populated && populated.tabs && populated.tabs[0];
       if (!tab) throw new Error("incognito window created without a tab");
     } else {
       tab = await chrome.tabs.create({ url, active: false });

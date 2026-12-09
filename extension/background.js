@@ -467,23 +467,10 @@ async function doSnapshot(params) {
     const interactive = 'a,button,input,textarea,select,[role], [contenteditable="true"]';
     const structural = 'a,button,input,textarea,select,[role],h1,h2,h3,h4,h5,h6,p,li,article,section,label,[data-testid]';
     const selector = opts.interactive ? interactive : structural;
-    let els = Array.from(root.querySelectorAll(selector));
-    if (opts.find) {
-      const needle = opts.find.toLowerCase();
-      els = els.filter((el) => (el.innerText || el.value || '').toLowerCase().includes(needle));
-      if (opts.context > 0) {
-        const keep = new Set(els);
-        for (const el of Array.from(keep)) {
-          let node = el.parentElement;
-          for (let i = 0; i < opts.context && node; i++, node = node.parentElement) keep.add(node);
-        }
-        els = Array.from(keep).filter((el) => el.matches(selector));
-      }
-    }
-    els = els.slice(0, opts.limit);
-    const depthOf = (el) => {
+    let frames = 0;
+    const depthOf = (el, doc) => {
       let d = 0, node = el;
-      while (node && node !== document.documentElement) { d++; node = node.parentElement; }
+      while (node && node !== doc.documentElement) { d++; node = node.parentElement; }
       return d;
     };
     const roleOf = (el) => {
@@ -499,20 +486,40 @@ async function doSnapshot(params) {
       return tag;
     };
     const nameOf = (el) => String(el.getAttribute('aria-label') || el.title || el.innerText || el.value || el.alt || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
-    const base = root === document ? 0 : depthOf(root);
-    return {
-      generation,
-      entries: [
-        ...els.map((el, i) => {
-          const ref = 'e' + i;
+    const walk = (doc, prefix, frameDepth) => {
+      const out = [];
+      let els = Array.from((prefix ? doc : root).querySelectorAll(selector));
+      if (opts.find) {
+        const needle = opts.find.toLowerCase();
+        els = els.filter((el) => (el.innerText || el.value || '').toLowerCase().includes(needle));
+        if (opts.context > 0) {
+          const keep = new Set(els);
+          for (const el of Array.from(keep)) {
+            let node = el.parentElement;
+            for (let i = 0; i < opts.context && node; i++, node = node.parentElement) keep.add(node);
+          }
+          els = Array.from(keep).filter((el) => el.matches(selector));
+        }
+      }
+      els.slice(0, opts.limit).forEach((el, i) => {
+        const ref = prefix + 'e' + i;
+        el.setAttribute('data-ba-ref', ref);
+        out.push({ ref, role: roleOf(el), name: nameOf(el), depth: Math.max(0, depthOf(el, doc) - (prefix ? 0 : depthOf(root, doc))), tag: el.tagName.toLowerCase() });
+      });
+      if (frameDepth < 3 && frames < 8) {
+        Array.from(doc.querySelectorAll('iframe')).slice(0, 8 - frames).forEach((el, i) => {
+          frames++;
+          const ref = prefix + 'f' + i;
           el.setAttribute('data-ba-ref', ref);
-          return { ref, role: roleOf(el), name: nameOf(el), depth: Math.max(0, depthOf(el) - base), tag: el.tagName.toLowerCase() };
-        }),
-        ...Array.from(document.querySelectorAll('iframe')).slice(0, 10).map((el, i) => ({
-          ref: 'f' + i, role: 'iframe', name: el.src || '', depth: Math.max(0, depthOf(el) - base), tag: 'iframe', iframe: true,
-        })),
-      ],
+          out.push({ ref, role: 'iframe', name: el.src || '', depth: frameDepth, tag: 'iframe', iframe: true });
+          let child = null;
+          try { child = el.contentDocument; } catch (e) {}
+          if (child) out.push(...walk(child, ref + '-', frameDepth + 1));
+        });
+      }
+      return out;
     };
+    return { generation, entries: walk(document, '', 0) };
   })()`;
   try {
     const value = await cdpEval(realId, expression);
@@ -540,7 +547,20 @@ async function doInput(params) {
     if (${generation} && window.__browserApiGen && ${generation} !== window.__browserApiGen) {
       return { ok: false, error: 'STALE_REF: page changed since snapshot' };
     }
-    const el = document.querySelector('[data-ba-ref=' + ${ref.replace(/"/g, "'")} + ']');
+    const findRef = (doc, wanted) => {
+      const direct = doc.querySelector('[data-ba-ref=' + wanted + ']');
+      if (direct) return direct;
+      for (const frame of doc.querySelectorAll('iframe')) {
+        try {
+          const child = frame.contentDocument;
+          if (!child) continue;
+          const found = findRef(child, wanted);
+          if (found) return found;
+        } catch (e) {}
+      }
+      return null;
+    };
+    const el = findRef(document, ${ref.replace(/"/g, "'")});
     if (!el) return { ok: false, error: 'STALE_REF: ref not found' };
     const a = ${JSON.stringify(action)};
     const v = ${value};

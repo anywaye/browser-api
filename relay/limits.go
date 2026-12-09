@@ -91,6 +91,8 @@ func errorInfo(message string) map[string]any {
 	code := "UPSTREAM_BROKEN"
 	hint := "The browser command failed. Inspect the result before retrying."
 	switch {
+	case strings.Contains(lower, "unknown tab_id") || strings.Contains(lower, "bad request") || strings.Contains(lower, "required"):
+		code, hint = "BAD_INPUT", "Check the tool input and retry."
 	case strings.Contains(lower, "stale_ref"):
 		code, hint = "STALE_REF", "Take a new snapshot before acting on an element ref."
 	case strings.Contains(lower, "read_only"):

@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"sync"
 )
 
 // Protocol version and capability list. Clients call /version before using a
@@ -136,7 +138,59 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	if res.OK {
+		if snapshot, ok := res.Value.(map[string]any); ok {
+			key := clientParam(req.Client) + ":" + fmt.Sprint(req.TabID)
+			entries := snapshotEntries(snapshot["entries"])
+			snapshotPrev.Lock()
+			previous := snapshotPrev.m[key]
+			added, removed := diffEntries(previous, entries)
+			snapshotPrev.m[key] = entries
+			snapshotPrev.Unlock()
+			snapshot["diff"] = map[string]any{"added": added, "removed": removed}
+			snapshot["delta"] = len(added) > 0 || len(removed) > 0
+		}
+	}
 	writeJSON(w, map[string]any{"ok": res.OK, "snapshot": res.Value, "error": res.Error})
+}
+
+var snapshotPrev = struct {
+	sync.Mutex
+	m map[string][]map[string]any
+}{m: map[string][]map[string]any{}}
+
+func snapshotEntries(value any) []map[string]any {
+	items, _ := value.([]any)
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if entry, ok := item.(map[string]any); ok {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func diffEntries(previous, current []map[string]any) ([]map[string]any, []map[string]any) {
+	old := map[string]map[string]any{}
+	for _, e := range previous {
+		old[fmt.Sprint(e["ref"])] = e
+	}
+	newSet := map[string]map[string]any{}
+	for _, e := range current {
+		newSet[fmt.Sprint(e["ref"])] = e
+	}
+	var added, removed []map[string]any
+	for ref, e := range newSet {
+		if _, ok := old[ref]; !ok {
+			added = append(added, e)
+		}
+	}
+	for ref, e := range old {
+		if _, ok := newSet[ref]; !ok {
+			removed = append(removed, e)
+		}
+	}
+	return added, removed
 }
 
 // handleInput performs one action on a ref from a snapshot.
@@ -188,6 +242,8 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 		Format   string `json:"format"`
 		Quality  int    `json:"quality"`
 		FullPage bool   `json:"full_page"`
+		Selector string `json:"selector"`
+		PDF      bool   `json:"pdf"`
 		Timeout  int    `json:"timeout_ms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -200,6 +256,7 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	res, err := s.sendCommand("screenshot", map[string]any{
 		"client": clientParam(req.Client), "browser": req.Browser, "tab_id": req.TabID,
 		"format": req.Format, "quality": req.Quality, "full_page": req.FullPage,
+		"selector": req.Selector, "pdf": req.PDF,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})

@@ -71,6 +71,16 @@ async function getToken() {
   return token || null;
 }
 
+async function hmacProof(token, message) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(token),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return btoa(String.fromCharCode(...new Uint8Array(sig)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 // Idle cleanup: close agent-created tabs nobody has touched in 15 minutes.
 // Tabs the user pinned or pulled out of the group are left alone.
 chrome.alarms.create("browser-api-cleanup", { periodInMinutes: 2 });
@@ -79,7 +89,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   const cutoff = Date.now() - 15 * 60 * 1000;
   for (const [key, tabId] of Array.from(heldTabs)) {
     const meta = heldMeta.get(key) || {};
-    if ((meta.touched || 0) > cutoff) continue;
+    if (meta.keepOpen || handoffTabs.has(tabId) || (meta.touched || 0) > cutoff) continue;
     try { await chrome.tabs.remove(tabId); } catch (e) {}
     heldTabs.delete(key);
     heldMeta.delete(key);
@@ -104,25 +114,28 @@ async function connect() {
 
   ws.onopen = () => {
     reconnectDelay = 1000;
-    const browser = navigator.userAgent.includes("Edg") ? "Edge" : "Chrome";
-    const hello = {
-      type: "hello", browser,
-      protocol: PROTOCOL,
-      capabilities: CAPABILITIES,
-    };
-    if (token) {
-      hello.token = token;
-    } else if (code) {
-      hello.type = "pair";
-      hello.code = code;
-    }
-    ws.send(JSON.stringify(hello));
+    // The relay sends a challenge first; we answer in onmessage with a proof.
   };
 
   ws.onmessage = async (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
     if (msg.type === "ping") return;
+    if (msg.type === "challenge") {
+      const token = await getToken();
+      const code = await getPairingCode();
+      const browser = navigator.userAgent.includes("Edg") ? "Edge" : "Chrome";
+      const port = await getPort();
+      if (token) {
+        const proof = await hmacProof(token, msg.nonce + "|127.0.0.1:" + port + "/extension");
+        ws.send(JSON.stringify({ type: "hello", browser, protocol: PROTOCOL, capabilities: CAPABILITIES, proof }));
+      } else if (code) {
+        ws.send(JSON.stringify({ type: "pair", browser, code }));
+      } else {
+        ws.send(JSON.stringify({ type: "hello", browser, protocol: PROTOCOL, capabilities: CAPABILITIES }));
+      }
+      return;
+    }
     if (msg.type === "paired") {
       await chrome.storage.local.set({ token: msg.token });
       await chrome.storage.local.remove("pairingCode");
@@ -211,6 +224,7 @@ async function handleCommand(msg) {
 // Keys are namespaced by client so several consumers can share one extension.
 const heldTabs = new Map();
 const heldMeta = new Map();
+const handoffTabs = new Set();
 
 function tabKey(client, id) {
   const s = String(id ?? "");
@@ -327,7 +341,7 @@ async function doTabs(params) {
     }
     const key = tabKey(client, tab.id);
     heldTabs.set(key, tab.id);
-    heldMeta.set(key, { readOnly: !!params.read_only, touched: Date.now(), client });
+    heldMeta.set(key, { readOnly: !!params.read_only, keepOpen: !!params.keep_open, touched: Date.now(), client });
     try {
       const group = await chrome.tabs.group({ tabIds: [tab.id] });
       await chrome.tabGroups.update(group, { title: "browser-api/" + client, collapsed: true });
@@ -474,11 +488,16 @@ async function doSnapshot(params) {
     const base = root === document ? 0 : depthOf(root);
     return {
       generation,
-      entries: els.map((el, i) => {
-        const ref = 'e' + i;
-        el.setAttribute('data-ba-ref', ref);
-        return { ref, role: roleOf(el), name: nameOf(el), depth: Math.max(0, depthOf(el) - base), tag: el.tagName.toLowerCase() };
-      }),
+      entries: [
+        ...els.map((el, i) => {
+          const ref = 'e' + i;
+          el.setAttribute('data-ba-ref', ref);
+          return { ref, role: roleOf(el), name: nameOf(el), depth: Math.max(0, depthOf(el) - base), tag: el.tagName.toLowerCase() };
+        }),
+        ...Array.from(document.querySelectorAll('iframe')).slice(0, 10).map((el, i) => ({
+          ref: 'f' + i, role: 'iframe', name: el.src || '', depth: Math.max(0, depthOf(el) - base), tag: 'iframe', iframe: true,
+        })),
+      ],
     };
   })()`;
   try {
@@ -535,7 +554,14 @@ async function doInput(params) {
       } catch (e) { navigated = true; break; }
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    return { ok: true, value: { action: result.action, navigated, url: after } };
+    let popups = 0;
+    let challenge = false;
+    try {
+      popups = (await chrome.tabs.query({ openerTabId: realId })).length;
+      const text = await cdpEval(realId, "(document.body && document.body.innerText || '')");
+      challenge = /verify you are human|captcha|are you a robot|just a moment/i.test(String(text || ""));
+    } catch (e) {}
+    return { ok: true, value: { action: result.action, navigated, url: after, popups, challenge } };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
   }
@@ -571,11 +597,25 @@ function resolveTab(params, { write = false } = {}) {
 async function doScreenshot(params) {
   try {
     const tabId = resolveTab(params);
+    const target = await ensureAttached(tabId);
+    if (params.pdf) {
+      const result = await chrome.debugger.sendCommand(target, "Page.printToPDF", {
+        printBackground: true, preferCSSPageSize: true,
+      });
+      return { ok: true, value: { data: result.data, format: "pdf" } };
+    }
     const format = params.format === "jpeg" ? "jpeg" : "png";
-    const result = await chrome.debugger.sendCommand(await ensureAttached(tabId), "Page.captureScreenshot", {
+    const capture = {
       format, quality: format === "jpeg" ? (params.quality || 80) : undefined,
       captureBeyondViewport: !!params.full_page, fromSurface: true,
-    });
+    };
+    if (params.selector) {
+      const rect = await cdpEval(tabId, `(() => { const el = document.querySelector(${JSON.stringify(params.selector)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height, scale: 1 }; })()`);
+      if (!rect) return { ok: false, error: "selector not found" };
+      capture.clip = rect;
+      capture.captureBeyondViewport = false;
+    }
+    const result = await chrome.debugger.sendCommand(target, "Page.captureScreenshot", capture);
     return { ok: true, value: { data: result.data, format } };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) };
@@ -712,6 +752,7 @@ async function doHandoff(params) {
   if (!tabId) {
     return { ok: false, error: "tab_id required for handoff" };
   }
+  handoffTabs.add(Number(tabId));
 
   try {
     const result = await chrome.scripting.executeScript({
@@ -733,6 +774,7 @@ async function doHandoff(params) {
       },
       args: [message],
     });
+    handoffTabs.delete(Number(tabId));
     const outcome = (result && result[0] && result[0].result) || "continued";
     return { ok: true, outcome };
   } catch (e) {

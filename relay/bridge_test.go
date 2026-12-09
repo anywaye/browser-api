@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -27,11 +26,15 @@ func TestFetchBridge(t *testing.T) {
 	}
 	defer conn.Close()
 
-	if err := os.WriteFile(tokenPath(srv.configDir), []byte("test-token"), 0600); err != nil {
+	if err := saveTokenFor(srv.configDir, "Chrome", "test-token"); err != nil {
 		t.Fatal(err)
 	}
-	// hello now requires a paired token
-	conn.WriteJSON(WSMessage{Type: "hello", Browser: "Chrome", Token: "test-token"})
+	var challenge WSMessage
+	if err := conn.ReadJSON(&challenge); err != nil {
+		t.Fatal(err)
+	}
+	proof := hmacProof("test-token", challenge.Nonce+"|"+fmt.Sprintf("127.0.0.1:%d/extension", srv.port))
+	conn.WriteJSON(WSMessage{Type: "hello", Browser: "Chrome", Proof: proof})
 
 	// listen for commands
 	go func() {

@@ -163,6 +163,11 @@ for a random 32-byte token stored at `~/.config/browser-api/token` (0600);
 every later hello must present it. Codes are created with `crypto/rand`, not
 time-derived.
 
+Pairing codes expire after 10 minutes. The relay challenges each connection with
+a fresh nonce; the extension answers with an HMAC-SHA256 proof of that nonce and
+`127.0.0.1:<port>/extension`, computed with its per-browser token. Tokens are
+stored in `~/.config/browser-api/tokens.json` (0600) keyed by browser name, so a
+token captured by a server on another port cannot be replayed.
 Several browsers can be paired at once: the relay keys connections by browser
 name, and commands accept `browser` to select one. Held tabs are grouped under
 `browser-api/<client>` and closed after 15 minutes idle; `read_only: true` on

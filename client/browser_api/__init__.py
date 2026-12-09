@@ -122,7 +122,7 @@ def handoff(tab_id=None, message="Please complete the action, then click Continu
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-def tabs(action="list", *, url=None, tab_id=None, profile=None, read_only=False, timeout_ms=30000, port=None):
+def tabs(action="list", *, url=None, tab_id=None, profile=None, read_only=False, keep_open=False, timeout_ms=30000, port=None):
     """Open/list/close tabs. profile='isolated' uses incognito; read_only refuses input."""
     ensure_relay(port)
     payload = {"action": action, "timeout_ms": timeout_ms}
@@ -134,6 +134,8 @@ def tabs(action="list", *, url=None, tab_id=None, profile=None, read_only=False,
         payload["profile"] = profile
     if read_only:
         payload["read_only"] = True
+    if keep_open:
+        payload["keep_open"] = True
     req = urllib.request.Request(
         f"{_base_url(port)}/tabs", data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST",
@@ -216,10 +218,11 @@ def version(port=None):
         return {"error": str(e)}
 
 
-def screenshot(tab_id, *, format="png", quality=80, full_page=False, timeout_ms=30000, port=None):
-    """Capture a held tab as base64 PNG/JPEG via CDP."""
+def screenshot(tab_id, *, format="png", quality=80, full_page=False, selector=None, pdf=False, timeout_ms=30000, port=None):
+    """Capture a held tab, an element, or print to PDF; returns base64 data."""
     return _post("/screenshot", {"tab_id": tab_id, "format": format, "quality": quality,
-                                 "full_page": full_page, "timeout_ms": timeout_ms, "port": port},
+                                 "full_page": full_page, "selector": selector, "pdf": pdf,
+                                 "timeout_ms": timeout_ms, "port": port},
                  timeout_ms / 1000 + 10)
 
 

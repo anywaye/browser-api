@@ -64,6 +64,8 @@ type WSMessage struct {
 	Result       *CommandResult `json:"result,omitempty"`
 	Browser      string         `json:"browser,omitempty"`
 	Token        string         `json:"token,omitempty"`
+	Nonce        string         `json:"nonce,omitempty"`
+	Proof        string         `json:"proof,omitempty"`
 	Error        string         `json:"error,omitempty"`
 }
 
@@ -91,13 +93,15 @@ func NewServer(port int, configDir string) *Server {
 
 func (s *Server) loadPairingCode() {
 	path := filepath.Join(s.configDir, "pairing_code")
-	data, err := os.ReadFile(path)
-	if err == nil && len(data) > 0 {
-		s.pairingCode = string(data)
-		return
+	if pairingCodeFresh(s.configDir) {
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			s.pairingCode = string(data)
+			return
+		}
 	}
 	s.pairingCode = generateCode()
 	os.WriteFile(path, []byte(s.pairingCode), 0600)
+	stampPairingCode(s.configDir)
 }
 
 func generateCode() string { return generateRandomCode() }
@@ -147,7 +151,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait for hello/pair message
+	// Challenge first so the extension proves it holds the paired token for
+	// this exact relay endpoint; a token stolen by another port cannot replay.
+	nonce := randomChallenge()
+	conn.WriteJSON(WSMessage{Type: "challenge", Nonce: nonce})
+
 	var hello WSMessage
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if err := conn.ReadJSON(&hello); err != nil {
@@ -155,40 +163,54 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	log.Printf("ws hello: type=%s browser=%s has_token=%v", hello.Type, hello.Browser, hello.Token != "")
+	log.Printf("ws hello: type=%s browser=%s has_proof=%v", hello.Type, hello.Browser, hello.Proof != "")
 
+	endpoint := fmt.Sprintf("127.0.0.1:%d/extension", s.port)
 	if hello.Type == "pair" {
-		if !secretEqual(hello.Code, s.pairingCode) {
-			conn.WriteJSON(WSMessage{Type: "error", Error: "invalid pairing code"})
+		if !pairingCodeFresh(s.configDir) || !secretEqual(hello.Code, s.pairingCode) {
+			conn.WriteJSON(WSMessage{Type: "error", Error: "invalid or expired pairing code"})
 			conn.Close()
 			return
 		}
 		token := randomToken()
-		if token == "" || saveToken(s.configDir, token) != nil {
+		browser := hello.Browser
+		if browser == "" {
+			browser = "Chrome"
+		}
+		if token == "" || saveTokenFor(s.configDir, browser, token) != nil {
 			conn.WriteJSON(WSMessage{Type: "error", Error: "could not create session token"})
 			conn.Close()
 			return
 		}
 		conn.WriteJSON(WSMessage{Type: "paired", Token: token})
 	} else if hello.Type == "hello" {
-		stored, err := readToken(s.configDir)
 		s.mu.Lock()
 		force := s.forcePair
 		s.forcePair = false
 		s.mu.Unlock()
-		if !force && (err != nil || !secretEqual(hello.Token, stored)) {
+		verified, ok := verifyProof(s.configDir, endpoint, nonce, hello.Proof, hello.Browser)
+		if force {
+			verified = hello.Browser
+			if verified == "" {
+				verified = "Chrome"
+			}
+			ok = true
+		}
+		if !ok {
 			conn.WriteJSON(WSMessage{Type: "error", Error: "pairing required"})
 			conn.Close()
 			return
 		}
-		if force || err != nil {
+		if force {
 			token := randomToken()
-			if token == "" || saveToken(s.configDir, token) != nil {
+			if token == "" || saveTokenFor(s.configDir, verified, token) != nil {
 				conn.WriteJSON(WSMessage{Type: "error", Error: "could not create session token"})
 				conn.Close()
 				return
 			}
 			conn.WriteJSON(WSMessage{Type: "paired", Token: token})
+		} else {
+			hello.Browser = verified
 		}
 	} else {
 		conn.WriteJSON(WSMessage{Type: "error", Error: "pairing required"})
@@ -461,6 +483,7 @@ func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
 		TabID    any    `json:"tab_id"`
 		Profile  string `json:"profile"`
 		ReadOnly bool   `json:"read_only"`
+		KeepOpen bool   `json:"keep_open"`
 		Timeout  int    `json:"timeout_ms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -473,7 +496,7 @@ func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
 	res, err := s.sendCommand("tabs", map[string]any{
 		"client": clientParam(req.Client), "browser": req.Browser, "action": req.Action,
 		"url": req.URL, "tab_id": req.TabID,
-		"profile": req.Profile, "read_only": req.ReadOnly,
+		"profile": req.Profile, "read_only": req.ReadOnly, "keep_open": req.KeepOpen,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})

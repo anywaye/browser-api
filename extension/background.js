@@ -304,23 +304,24 @@ async function doTabs(params) {
     const url = params.url || "about:blank";
     let tab;
     if (params.profile === "isolated") {
-      // chrome.tabs.create has no incognito option; create a background incognito window.
-      const created = await new Promise((resolve, reject) => {
-        chrome.windows.create({ url, incognito: true, focused: false }, (win) => {
+      // chrome.tabs.create has no incognito option. Create an incognito window,
+      // then discover its tab by diffing windows: the create callback is not
+      // reliable about returning a populated Window in MV3.
+      const call = (name, ...args) => new Promise((resolve, reject) => {
+        chrome.windows[name](...args, (result) => {
           const err = chrome.runtime.lastError && chrome.runtime.lastError.message;
-          if (err || !win) reject(new Error(err || "chrome.windows.create returned no window; enable 'Allow in incognito' for browser-api in chrome://extensions"));
-          else resolve(win);
+          if (err) reject(new Error(err)); else resolve(result);
         });
       });
-      // windows.create does not populate tabs in its callback; ask for them.
-      const populated = await new Promise((resolve, reject) => {
-        chrome.windows.get(created.id, { populate: true }, (win) => {
-          const err = chrome.runtime.lastError;
-          if (err) reject(new Error(err.message)); else resolve(win);
-        });
-      });
-      tab = populated && populated.tabs && populated.tabs[0];
-      if (!tab) throw new Error("incognito window created without a tab");
+      const before = new Set((await call("getAll", { populate: true })).map((w) => w.id));
+      await call("create", { url, incognito: true, focused: false });
+      for (let i = 0; i < 30; i++) {
+        const windows = await call("getAll", { populate: true });
+        const created = windows.find((w) => !before.has(w.id) && w.incognito && w.tabs && w.tabs[0]);
+        if (created) { tab = created.tabs[0]; break; }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!tab) throw new Error("incognito window created but no tab was found; enable 'Allow in incognito' for browser-api");
     } else {
       tab = await chrome.tabs.create({ url, active: false });
     }

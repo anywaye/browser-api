@@ -408,13 +408,18 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// wait for result
 	select {
 	case res := <-ch:
-		writeJSON(w, map[string]any{
+		out := map[string]any{
 			"ok":        res.OK,
 			"html":      res.HTML,
 			"final_url": res.FinalURL,
 			"status":    res.Status,
 			"error":     res.Error,
-		})
+		}
+		if res.Status == 429 {
+			out["rate_limited"] = true
+			out["error_signal"] = errorInfo("rate limited: HTTP 429")
+		}
+		writeJSON(w, out)
 	case <-time.After(time.Duration(req.TimeoutMs+5000) * time.Millisecond):
 		s.pendingMu.Lock()
 		delete(s.pending, id)

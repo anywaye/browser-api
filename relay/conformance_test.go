@@ -71,6 +71,9 @@ func fakeExtension(t *testing.T, port int, browser, token string) {
 			case "fetch":
 				result.HTML = "<html><body><h1>Conformance</h1></body></html>"
 				result.FinalURL = "https://example.com"
+				if raw, _ := msg.Params["url"].(string); strings.Contains(raw, "rate") {
+					result.Status = 429
+				}
 			case "tabs":
 				client, _ := msg.Params["client"].(string)
 				if msg.Params["action"] == "open" {
@@ -78,6 +81,12 @@ func fakeExtension(t *testing.T, port int, browser, token string) {
 				}
 			case "eval":
 				result.Value = "conformance"
+			case "input":
+				if ref, _ := msg.Params["ref"].(string); ref == "challenge" {
+					result.Value = map[string]any{"challenge": true, "action": "click"}
+				} else {
+					result.Value = map[string]any{"action": "click", "navigated": false}
+				}
 			case "snapshot":
 				result.Value = map[string]any{"generation": "1", "entries": []any{map[string]any{
 					"ref": "e0", "role": "button", "name": "OK", "depth": 1,
@@ -255,5 +264,27 @@ func TestConformanceLimitKeyAndErrorMapping(t *testing.T) {
 		if got := errorInfo(message)["code"]; got != code {
 			t.Errorf("errorInfo(%q) = %v, want %s", message, got, code)
 		}
+	}
+}
+func TestConformanceChallengeAndRateLimitSignals(t *testing.T) {
+	port := freePort(t)
+	s := startRelay(t, port)
+	_ = saveTokenFor(s.configDir, "Chrome", "signal-token")
+	fakeExtension(t, port, "Chrome", "signal-token")
+	waitConnected(t, port)
+
+	rate := post(t, port, "/fetch", map[string]any{"url": "https://example.com/rate"})
+	if rate["rate_limited"] != true {
+		t.Fatalf("rate limit not signalled: %v", rate)
+	}
+	if signal, ok := rate["error_signal"].(map[string]any); !ok || signal["code"] != "RATE_LIMITED" {
+		t.Fatalf("bad rate-limit signal: %v", rate["error_signal"])
+	}
+	challenge := post(t, port, "/input", map[string]any{"tab_id": "a:1", "action": "click", "ref": "challenge"})
+	if challenge["challenge"] != true {
+		t.Fatalf("challenge not signalled: %v", challenge)
+	}
+	if signal, ok := challenge["error_signal"].(map[string]any); !ok || signal["code"] != "PLATFORM_BLOCKED" {
+		t.Fatalf("bad challenge signal: %v", challenge["error_signal"])
 	}
 }

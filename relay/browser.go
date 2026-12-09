@@ -226,7 +226,12 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": res.OK, "result": res.Value, "error": res.Error})
+	out := map[string]any{"ok": res.OK, "result": res.Value, "error": res.Error}
+	if value, ok := res.Value.(map[string]any); ok && value["challenge"] == true {
+		out["challenge"] = true
+		out["error_signal"] = errorInfo("platform blocked: verification challenge")
+	}
+	writeJSON(w, out)
 }
 
 // handleScreenshot captures a PNG/JPEG of a held tab via CDP.

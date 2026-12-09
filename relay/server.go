@@ -32,6 +32,7 @@ type Server struct {
 	ext         *ExtensionConn
 	exts        map[string]*ExtensionConn
 	pairingCode string
+	forcePair   bool
 	pending     map[string]chan CommandResult
 	pendingMu   sync.Mutex
 }
@@ -122,6 +123,7 @@ func (s *Server) Run() error {
 	mux.HandleFunc("/version", wrap(s.handleVersion))
 	mux.HandleFunc("/status", wrap(s.handleStatus))
 	mux.HandleFunc("/pair", wrap(s.handlePair))
+	mux.HandleFunc("/pair/force", wrap(s.handleForcePair))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		w.Write([]byte("ok"))
@@ -164,10 +166,23 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		conn.WriteJSON(WSMessage{Type: "paired", Token: token})
 	} else if hello.Type == "hello" {
 		stored, err := readToken(s.configDir)
-		if err != nil || !secretEqual(hello.Token, stored) {
+		s.mu.Lock()
+		force := s.forcePair
+		s.forcePair = false
+		s.mu.Unlock()
+		if err != nil || (!secretEqual(hello.Token, stored) && !force) {
 			conn.WriteJSON(WSMessage{Type: "error", Error: "pairing required"})
 			conn.Close()
 			return
+		}
+		if force || err != nil {
+			token := randomToken()
+			if token == "" || saveToken(s.configDir, token) != nil {
+				conn.WriteJSON(WSMessage{Type: "error", Error: "could not create session token"})
+				conn.Close()
+				return
+			}
+			conn.WriteJSON(WSMessage{Type: "paired", Token: token})
 		}
 	} else {
 		conn.WriteJSON(WSMessage{Type: "error", Error: "pairing required"})
@@ -606,4 +621,28 @@ func GeneratePairingCode(port int) (string, error) {
 	var data map[string]string
 	json.NewDecoder(resp.Body).Decode(&data)
 	return data["code"], nil
+}
+
+// handleForcePair lets a local tool pair the next extension connection after
+// validating the same one-time code the Options page would ask for.
+func (s *Server) handleForcePair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
+		return
+	}
+	if !secretEqual(req.Code, s.pairingCode) {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid pairing code"})
+		return
+	}
+	s.mu.Lock()
+	s.forcePair = true
+	s.mu.Unlock()
+	writeJSON(w, map[string]any{"ok": true, "message": "extension will pair on its next reconnect"})
 }

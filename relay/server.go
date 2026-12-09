@@ -69,7 +69,12 @@ type WSMessage struct {
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
-		return validateExtensionOrigin(r.Header.Get("Origin"))
+		origin := r.Header.Get("Origin")
+		if !validateExtensionOrigin(origin) {
+			log.Printf("rejected extension websocket origin: %q", origin)
+			return false
+		}
+		return true
 	},
 }
 
@@ -150,6 +155,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
+	log.Printf("ws hello: type=%s browser=%s has_token=%v", hello.Type, hello.Browser, hello.Token != "")
 
 	if hello.Type == "pair" {
 		if !secretEqual(hello.Code, s.pairingCode) {
@@ -170,7 +176,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		force := s.forcePair
 		s.forcePair = false
 		s.mu.Unlock()
-		if err != nil || (!secretEqual(hello.Token, stored) && !force) {
+		if !force && (err != nil || !secretEqual(hello.Token, stored)) {
 			conn.WriteJSON(WSMessage{Type: "error", Error: "pairing required"})
 			conn.Close()
 			return

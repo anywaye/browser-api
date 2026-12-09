@@ -216,3 +216,44 @@ func TestConformanceSecurityValidation(t *testing.T) {
 		t.Fatal("cross-site request accepted")
 	}
 }
+
+func TestConformanceErrorCodesAndDoctor(t *testing.T) {
+	port := freePort(t)
+	_ = startRelay(t, port)
+	out := post(t, port, "/eval", map[string]any{"expression": "1"})
+	errObj, ok := out["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected structured error, got %v", out["error"])
+	}
+	if errObj["code"] != "NEED_SETUP" && errObj["code"] != "NOT_CONNECTED" {
+		t.Fatalf("unexpected code %v", errObj["code"])
+	}
+	doctor := post(t, port, "/doctor", map[string]any{})
+	if doctor["ok"] != true {
+		t.Fatalf("doctor failed: %v", doctor)
+	}
+	checks, ok := doctor["checks"].(map[string]any)
+	if !ok || checks["protocol"] == nil || checks["limits"] == nil {
+		t.Fatalf("doctor checks incomplete: %v", doctor)
+	}
+}
+
+func TestConformanceLimitKeyAndErrorMapping(t *testing.T) {
+	if got := limitKey(map[string]any{"url": "https://example.com/a"}); got != "example.com" {
+		t.Fatalf("limitKey = %q", got)
+	}
+	if got := limitKey(map[string]any{"client": "reach"}); got != "client:reach" {
+		t.Fatalf("limitKey = %q", got)
+	}
+	for message, code := range map[string]string{
+		"STALE_REF: page changed": "STALE_REF",
+		"READ_ONLY: tab refuses":  "READ_ONLY",
+		"browser queue full":      "BUSY",
+		"timeout waiting":         "TIMEOUT",
+		"Not logged into x.com":   "NEED_LOGIN",
+	} {
+		if got := errorInfo(message)["code"]; got != code {
+			t.Errorf("errorInfo(%q) = %v, want %s", message, got, code)
+		}
+	}
+}

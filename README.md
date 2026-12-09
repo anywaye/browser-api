@@ -154,6 +154,19 @@ curl -X POST http://127.0.0.1:19999/screenshot \
 
 Python client: `console()`, `network()`, `screenshot()`.
 
+### Backpressure, errors and health
+
+The relay applies Agent Reach-style backpressure: at most 2 concurrent commands
+per origin and 4 overall (`BROWSER_API_SITE_SLOTS`, `BROWSER_API_GLOBAL_SLOTS`).
+An optional `BROWSER_API_PACE_MS` puts a gap between searches on the same site;
+a command waits up to `BROWSER_API_QUEUE_WAIT_MS` (default 120 s) then returns
+`BUSY`. Failures carry a structured code clients can branch on:
+
+`BAD_INPUT`, `NEED_SETUP`, `NEED_LOGIN`, `PLATFORM_BLOCKED`, `RATE_LIMITED`,
+`BUSY`, `TIMEOUT`, `UPSTREAM_BROKEN`, `STALE_REF`, `READ_ONLY`.
+
+`GET /doctor` reports relay/extension/token state, protocol version and
+capabilities, active limits, and the error-code list.
 ### Security and sessions
 
 The relay accepts extension WebSocket connections only from `chrome-extension://`

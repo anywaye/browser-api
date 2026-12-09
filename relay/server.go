@@ -130,6 +130,7 @@ func (s *Server) Run() error {
 	mux.HandleFunc("/console", wrap(s.handleConsole))
 	mux.HandleFunc("/network", wrap(s.handleNetwork))
 	mux.HandleFunc("/version", wrap(s.handleVersion))
+	mux.HandleFunc("/doctor", wrap(s.handleDoctor))
 	mux.HandleFunc("/status", wrap(s.handleStatus))
 	mux.HandleFunc("/pair", wrap(s.handlePair))
 	mux.HandleFunc("/pair/force", wrap(s.handleForcePair))
@@ -441,6 +442,11 @@ func (s *Server) sendCommand(action string, params map[string]any, timeoutMs int
 	if ext == nil {
 		return CommandResult{}, fmt.Errorf("%s", errNotConnected)
 	}
+	release, limErr := acquireLimit(limitKey(params))
+	if limErr != nil {
+		return CommandResult{}, limErr
+	}
+	defer release()
 	if timeoutMs <= 0 {
 		timeoutMs = 30000
 	}
@@ -611,6 +617,11 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
+	if m, ok := v.(map[string]any); ok && m["ok"] == false {
+		if message, ok := m["error"].(string); ok && message != "" {
+			m["error"] = errorInfo(message)
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
 }
@@ -679,4 +690,31 @@ func (s *Server) handleForcePair(w http.ResponseWriter, r *http.Request) {
 	s.forcePair = true
 	s.mu.Unlock()
 	writeJSON(w, map[string]any{"ok": true, "message": "extension will pair on its next reconnect"})
+}
+
+func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	ext := s.ext
+	browsers := make([]string, 0, len(s.exts))
+	for name := range s.exts {
+		browsers = append(browsers, name)
+	}
+	code := s.pairingCode
+	s.mu.Unlock()
+	sort.Strings(browsers)
+	_, tokenErr := os.ReadFile(tokenPath(s.configDir))
+	limits.Lock()
+	global, siteSlots, maxGlobal, pace := limits.global, limits.siteSlots, limits.maxGlobal, limits.pace
+	limits.Unlock()
+	writeJSON(w, map[string]any{
+		"ok": true,
+		"checks": map[string]any{
+			"relay":       "ok",
+			"extension":   map[string]any{"connected": ext != nil, "browsers": browsers},
+			"pairing":     map[string]any{"code_fresh": pairingCodeFresh(s.configDir), "code": code, "token": tokenErr == nil},
+			"protocol":    map[string]any{"version": protocolVersion, "capabilities": protocolCapabilities},
+			"limits":      map[string]any{"in_flight": global, "site_slots": siteSlots, "global_slots": maxGlobal, "pace_ms": pace.Milliseconds()},
+			"error_codes": []string{"BAD_INPUT", "NEED_SETUP", "NEED_LOGIN", "PLATFORM_BLOCKED", "RATE_LIMITED", "BUSY", "TIMEOUT", "UPSTREAM_BROKEN", "STALE_REF", "READ_ONLY"},
+		},
+	})
 }

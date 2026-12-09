@@ -454,11 +454,14 @@ func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Client  string `json:"client"`
-		Action  string `json:"action"`
-		URL     string `json:"url"`
-		TabID   any    `json:"tab_id"`
-		Timeout int    `json:"timeout_ms"`
+		Client   string `json:"client"`
+		Browser  string `json:"browser"`
+		Action   string `json:"action"`
+		URL      string `json:"url"`
+		TabID    any    `json:"tab_id"`
+		Profile  string `json:"profile"`
+		ReadOnly bool   `json:"read_only"`
+		Timeout  int    `json:"timeout_ms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "bad request: " + err.Error()})
@@ -468,8 +471,9 @@ func (s *Server) handleTabs(w http.ResponseWriter, r *http.Request) {
 		req.Action = "list"
 	}
 	res, err := s.sendCommand("tabs", map[string]any{
-		"client": clientParam(req.Client), "action": req.Action,
+		"client": clientParam(req.Client), "browser": req.Browser, "action": req.Action,
 		"url": req.URL, "tab_id": req.TabID,
+		"profile": req.Profile, "read_only": req.ReadOnly,
 	}, req.Timeout)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -486,6 +490,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Client     string `json:"client"`
+		Browser    string `json:"browser"`
 		TabID      any    `json:"tab_id"`
 		Expression string `json:"expression"`
 		Timeout    int    `json:"timeout_ms"`
@@ -499,7 +504,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.sendCommand("eval", map[string]any{
-		"client": clientParam(req.Client),
+		"client": clientParam(req.Client), "browser": req.Browser,
 		"tab_id": req.TabID, "expression": req.Expression,
 	}, req.Timeout)
 	if err != nil {

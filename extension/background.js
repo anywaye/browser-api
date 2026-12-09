@@ -302,11 +302,14 @@ async function doTabs(params) {
   const action = params.action || "list";
   if (action === "open") {
     const url = params.url || "about:blank";
-    const incognito = params.profile === "isolated";
-    const tab = await chrome.tabs.create({
-      url, active: false,
-      ...(incognito ? { incognito: true } : {}),
-    });
+    let tab;
+    if (params.profile === "isolated") {
+      // chrome.tabs.create has no incognito option; create a background incognito window.
+      const win = await chrome.windows.create({ url, incognito: true, focused: false });
+      tab = win.tabs[0];
+    } else {
+      tab = await chrome.tabs.create({ url, active: false });
+    }
     const key = tabKey(client, tab.id);
     heldTabs.set(key, tab.id);
     heldMeta.set(key, { readOnly: !!params.read_only, touched: Date.now(), client });

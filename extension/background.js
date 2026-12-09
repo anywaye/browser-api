@@ -307,8 +307,9 @@ async function doTabs(params) {
       // chrome.tabs.create has no incognito option; create a background incognito window.
       const created = await new Promise((resolve, reject) => {
         chrome.windows.create({ url, incognito: true, focused: false }, (win) => {
-          const err = chrome.runtime.lastError;
-          if (err) reject(new Error(err.message)); else resolve(win);
+          const err = chrome.runtime.lastError && chrome.runtime.lastError.message;
+          if (err || !win) reject(new Error(err || "chrome.windows.create returned no window; enable 'Allow in incognito' for browser-api in chrome://extensions"));
+          else resolve(win);
         });
       });
       // windows.create does not populate tabs in its callback; ask for them.
